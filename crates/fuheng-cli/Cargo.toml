@@ -1,0 +1,31 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "fuheng-cli"
+description = "符衡命令行：提交契约描述、查看状态、安装内核。命令名 fuheng，简写 fh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fuheng"
+path = "src/main.rs"
+
+[[bin]]
+name = "fh"
+path = "src/bin/fh.rs"
+
+[dependencies]
+fuheng-api.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

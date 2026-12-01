@@ -1,0 +1,11 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 另一个租户里的同名应用：命名空间不同，互不影响
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: web, tenant: globex, project: shop, env: dev }
+spec:
+  source: { type: image, image: "docker.io/library/nginx:1.27-alpine" }
+  ports:
+    - { name: http, port: 80 }

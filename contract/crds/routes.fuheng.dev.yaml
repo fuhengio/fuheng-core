@@ -1,0 +1,150 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+# 由 tools/gen_crd.py 从契约生成，请勿手改。
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: routes.fuheng.dev
+spec:
+  group: fuheng.dev
+  names:
+    kind: Route
+    plural: routes
+    singular: route
+    listKind: RouteList
+    shortNames:
+    - fr
+    categories:
+    - fuheng
+  scope: Namespaced
+  versions:
+  - name: v0
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+    - name: Age
+      type: date
+      jsonPath: .metadata.creationTimestamp
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            type: object
+            required:
+            - type
+            - target
+            properties:
+              type:
+                enum:
+                - http
+                - tcp
+                - udp
+                type: string
+              target:
+                type: object
+                required:
+                - app
+                - port
+                properties:
+                  app:
+                    type: string
+                    pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                    description: 小写字母、数字和连字符，最长 63 个字符
+                  port:
+                    type: string
+                    pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                    description: App 中声明的端口名
+              http:
+                type: object
+                properties:
+                  host:
+                    type: string
+                    description: 自有域名。省略时使用平台分配的子域名。
+                  paths:
+                    type: array
+                    items:
+                      type: string
+                      pattern: ^/
+                  tls:
+                    type: object
+                    required:
+                    - mode
+                    properties:
+                      mode:
+                        description: auto 自动申请和续期；custom 使用自带证书；none 不加密（仅限内部）
+                        enum:
+                        - auto
+                        - custom
+                        - none
+                        type: string
+                      certificate:
+                        type: object
+                        required:
+                        - credential
+                        properties:
+                          credential:
+                            type: string
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                            description: 小写字母、数字和连字符，最长 63 个字符
+                          key:
+                            type: string
+                    x-kubernetes-validations:
+                    - rule: self.mode != 'custom' || has(self.certificate)
+                      message: 自带证书时必须引用证书
+                  auth:
+                    type: object
+                    properties:
+                      required:
+                        type: boolean
+                        default: false
+                      provider:
+                        type: string
+                        description: 单点登录提供方
+                  rateLimit:
+                    type: object
+                    properties:
+                      requestsPerSecond:
+                        type: integer
+                        minimum: 1
+              port:
+                description: 对外开放的四层端口。type 为 tcp 或 udp 时必填。
+                type: integer
+                minimum: 1
+                maximum: 65535
+              canary:
+                description: 按比例灰度。需要七层能力，只对 http 有效。
+                type: object
+                required:
+                - app
+                - weight
+                properties:
+                  app:
+                    type: string
+                    pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                    description: 小写字母、数字和连字符，最长 63 个字符
+                  weight:
+                    type: integer
+                    minimum: 0
+                    maximum: 100
+            x-kubernetes-validations:
+            - rule: self.type == 'http' || has(self.port)
+              message: 四层入口必须指定端口
+            - rule: self.type == 'http' || (!has(self.http) && !has(self.canary))
+              message: 四层入口不能带 HTTP 设置或灰度
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec

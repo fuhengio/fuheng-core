@@ -14,3 +14,6 @@ Thumbs.db
 
 # 摸底产生的大文件
 spikes/**/out/
+
+# 构建产物
+dist/

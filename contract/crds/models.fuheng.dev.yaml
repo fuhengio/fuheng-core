@@ -1,0 +1,173 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+# 由 tools/gen_crd.py 从契约生成，请勿手改。
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: models.fuheng.dev
+spec:
+  group: fuheng.dev
+  names:
+    kind: Model
+    plural: models
+    singular: model
+    listKind: ModelList
+    shortNames:
+    - fm
+    categories:
+    - fuheng
+  scope: Namespaced
+  versions:
+  - name: v0
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+    - name: Age
+      type: date
+      jsonPath: .metadata.creationTimestamp
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            type: object
+            required:
+            - location
+            - purpose
+            properties:
+              location:
+                enum:
+                - cloud
+                - local
+                type: string
+              purpose:
+                enum:
+                - chat
+                - embedding
+                type: string
+              providers:
+                description: 云端供应商，按顺序降级。每一项都必须锁定模型版本，并且是已通过评测的组合。
+                type: array
+                minItems: 1
+                maxItems: 8
+                items:
+                  type: object
+                  required:
+                  - provider
+                  - model
+                  - version
+                  - regions
+                  properties:
+                    provider:
+                      type: string
+                    model:
+                      type: string
+                    version:
+                      type: string
+                      description: 锁定的模型版本
+                    credential:
+                      type: object
+                      required:
+                      - credential
+                      properties:
+                        credential:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                        key:
+                          type: string
+                    regions:
+                      description: 该供应商处理数据的地域，用于驻留判断
+                      type: array
+                      minItems: 1
+                      maxItems: 16
+                      items:
+                        description: 地域标识，如 cn-chengdu、cn-east-2。上限用于约束 CEL 规则的求值成本
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+              local:
+                type: object
+                required:
+                - model
+                - version
+                properties:
+                  model:
+                    type: string
+                  version:
+                    type: string
+              strategy:
+                enum:
+                - cost_then_latency
+                - latency_then_cost
+                - fixed_order
+                default: cost_then_latency
+                type: string
+              allowedDataClasses:
+                description: 允许送入该模型的数据分级。只能比路由矩阵更严。
+                type: array
+                minItems: 1
+                maxItems: 4
+                x-kubernetes-list-type: set
+                items:
+                  enum:
+                  - public
+                  - internal
+                  - confidential
+                  - personal
+                  type: string
+              residency:
+                description: 数据允许到达的地域。供应商的 regions 不在其内的不进入候选。
+                type: array
+                minItems: 1
+                maxItems: 16
+                items:
+                  description: 地域标识，如 cn-chengdu、cn-east-2。上限用于约束 CEL 规则的求值成本
+                  type: string
+                  minLength: 1
+                  maxLength: 64
+              quota:
+                type: object
+                properties:
+                  tokensPerDay:
+                    type: integer
+                    minimum: 0
+                  budgetPerMonth:
+                    type: number
+                    minimum: 0
+                    description: 费用上限，达到后熔断
+              evaluation:
+                type: object
+                properties:
+                  suite:
+                    type: string
+                    description: 评测集标识
+                  rerunInterval:
+                    type: string
+                    pattern: ^[0-9]+(ms|s|m|h|d)$
+                    description: 定期重跑，发现同版本号下的静默更新
+            x-kubernetes-validations:
+            - rule: self.location != 'cloud' || (has(self.providers) && has(self.allowedDataClasses) && has(self.residency))
+              message: 云端模型必须声明 providers、allowedDataClasses、residency
+            - rule: self.location != 'local' || has(self.local)
+              message: 本地模型必须给出 local
+            - rule: self.location != 'cloud' || !self.allowedDataClasses.exists(c, c in ['confidential', 'personal'])
+              message: R6：云端模型不得接收 confidential、personal 分级的数据
+            - rule: self.location != 'cloud' || self.providers.all(p, p.regions.all(r, r in self.residency))
+              message: R10：供应商的地域必须全部在 residency 之内
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec

@@ -1,0 +1,261 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+# 由 tools/gen_crd.py 从契约生成，请勿手改。
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: policies.fuheng.dev
+spec:
+  group: fuheng.dev
+  names:
+    kind: Policy
+    plural: policies
+    singular: policy
+    listKind: PolicyList
+    shortNames:
+    - fp
+    categories:
+    - fuheng
+  scope: Namespaced
+  versions:
+  - name: v0
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+    - name: Age
+      type: date
+      jsonPath: .metadata.creationTimestamp
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            type: object
+            required:
+            - type
+            properties:
+              type:
+                enum:
+                - model_routing
+                - approval
+                - quota
+                - network
+                type: string
+              rules:
+                type: array
+                items:
+                  type: object
+                  required:
+                  - when
+                  - use
+                  properties:
+                    when:
+                      type: object
+                      minProperties: 1
+                      properties:
+                        data_class:
+                          type: array
+                          minItems: 1
+                          x-kubernetes-list-type: set
+                          items:
+                            enum:
+                            - public
+                            - internal
+                            - confidential
+                            - personal
+                            type: string
+                        task:
+                          type: string
+                    use:
+                      enum:
+                      - cloud
+                      - local
+                      type: string
+                    prefer:
+                      description: Model 对象的名称，按顺序降级
+                      type: array
+                      items:
+                        type: string
+                        pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                        description: 小写字母、数字和连字符，最长 63 个字符
+              default:
+                description: 都不匹配时的选择。矩阵是最终裁决，这里写 cloud 也不会让 confidential 和 personal 走云端。
+                type: object
+                required:
+                - use
+                properties:
+                  use:
+                    enum:
+                    - cloud
+                    - local
+                    type: string
+                  strategy:
+                    enum:
+                    - cost_then_latency
+                    - latency_then_cost
+                    - fixed_order
+                    type: string
+              approvals:
+                description: 各类动作的审批要求。只能比 action-classes.yaml 的默认值更严（字段名不用 rules，避免与 model_routing 的 rules 同名不同构）
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  required:
+                  - actionClass
+                  - require
+                  properties:
+                    actionClass:
+                      type: string
+                      description: registry/action-classes.yaml 中的类别
+                    env:
+                      enum:
+                      - dev
+                      - preview
+                      - prod
+                      type: string
+                    require:
+                      enum:
+                      - auto
+                      - policy
+                      - human
+                      type: string
+              limits:
+                type: object
+                minProperties: 1
+                properties:
+                  cpu:
+                    type: string
+                    pattern: ^([0-9]+(\.[0-9]+)?|[0-9]+m)$
+                    description: 核数，如 "2"、"0.5"、"500m"
+                  memory:
+                    type: string
+                    pattern: ^[0-9]+(Mi|Gi)$
+                  storage:
+                    type: string
+                    pattern: ^[0-9]+(Mi|Gi|Ti)$
+                  tokensPerDay:
+                    type: integer
+                    minimum: 0
+                  budgetPerMonth:
+                    type: number
+                    minimum: 0
+                  externalHarnessEgressBytesPerSession:
+                    type: integer
+                    minimum: 0
+              allow:
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  required:
+                  - from
+                  - to
+                  properties:
+                    from:
+                      type: object
+                      required:
+                      - tenant
+                      properties:
+                        tenant:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                        project:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                        object:
+                          type: object
+                          required:
+                          - kind
+                          - name
+                          properties:
+                            project:
+                              type: string
+                              pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                              description: 小写字母、数字和连字符，最长 63 个字符
+                            kind:
+                              enum:
+                              - App
+                              - Data
+                              - Model
+                              - Job
+                              - Route
+                              - Policy
+                              - Agent
+                              - Credential
+                              type: string
+                            name:
+                              type: string
+                              pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                              description: 小写字母、数字和连字符，最长 63 个字符
+                    to:
+                      type: object
+                      required:
+                      - tenant
+                      properties:
+                        tenant:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                        project:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                        object:
+                          type: object
+                          required:
+                          - kind
+                          - name
+                          properties:
+                            project:
+                              type: string
+                              pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                              description: 小写字母、数字和连字符，最长 63 个字符
+                            kind:
+                              enum:
+                              - App
+                              - Data
+                              - Model
+                              - Job
+                              - Route
+                              - Policy
+                              - Agent
+                              - Credential
+                              type: string
+                            name:
+                              type: string
+                              pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                              description: 小写字母、数字和连字符，最长 63 个字符
+                    ports:
+                      type: array
+                      items:
+                        type: integer
+                        minimum: 1
+                        maximum: 65535
+            x-kubernetes-validations:
+            - rule: self.type != 'model_routing' || has(self.default)
+              message: 模型路由策略必须给出 default
+            - rule: self.type != 'approval' || has(self.approvals)
+              message: 审批策略必须给出 approvals
+            - rule: self.type != 'quota' || has(self.limits)
+              message: 配额策略必须给出 limits
+            - rule: self.type != 'network' || has(self.allow)
+              message: 网络策略必须给出 allow
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec

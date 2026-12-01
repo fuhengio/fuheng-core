@@ -1,0 +1,232 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+# 由 tools/gen_crd.py 从契约生成，请勿手改。
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: jobs.fuheng.dev
+spec:
+  group: fuheng.dev
+  names:
+    kind: Job
+    plural: jobs
+    singular: job
+    listKind: JobList
+    shortNames:
+    - fj
+    categories:
+    - fuheng
+  scope: Namespaced
+  versions:
+  - name: v0
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+    - name: Age
+      type: date
+      jsonPath: .metadata.creationTimestamp
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            type: object
+            required:
+            - type
+            properties:
+              type:
+                enum:
+                - once
+                - cron
+                - workflow
+                type: string
+              schedule:
+                type: string
+                description: cron 表达式，type 为 cron 时必填
+              source:
+                type: object
+                required:
+                - type
+                properties:
+                  type:
+                    enum:
+                    - repo
+                    - image
+                    - artifact
+                    type: string
+                  repo:
+                    type: string
+                  ref:
+                    type: string
+                    description: 分支、标签或提交
+                  path:
+                    type: string
+                    description: 仓库内的子目录
+                  stack:
+                    type: string
+                    description: 技术栈提示，如 java-spring-boot、go、nextjs
+                  image:
+                    type: string
+                  pullSecret:
+                    type: object
+                    required:
+                    - credential
+                    properties:
+                      credential:
+                        type: string
+                        pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                        description: 小写字母、数字和连字符，最长 63 个字符
+                      key:
+                        type: string
+                  artifact:
+                    type: string
+                    description: 制品地址，如 jar 包
+                  runtime:
+                    type: string
+                    description: 运行时及版本，如 jdk8、jdk17
+                  command:
+                    type: array
+                    items:
+                      type: string
+              resources:
+                type: object
+                properties:
+                  cpu:
+                    type: string
+                    pattern: ^([0-9]+(\.[0-9]+)?|[0-9]+m)$
+                    description: 核数，如 "2"、"0.5"、"500m"
+                  memory:
+                    type: string
+                    pattern: ^[0-9]+(Mi|Gi)$
+              env:
+                type: array
+                items:
+                  type: object
+                  required:
+                  - name
+                  properties:
+                    name:
+                      type: string
+                      pattern: ^[A-Za-z_][A-Za-z0-9_]*$
+                    value:
+                      type: string
+                    credentialRef:
+                      type: object
+                      required:
+                      - credential
+                      properties:
+                        credential:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                        key:
+                          type: string
+                  oneOf:
+                  - required:
+                    - value
+                  - required:
+                    - credentialRef
+              timeout:
+                type: string
+                pattern: ^[0-9]+(ms|s|m|h|d)$
+              retries:
+                type: integer
+                minimum: 0
+                maximum: 10
+                default: 0
+              concurrency:
+                description: 上一次未结束时是否允许再启动
+                enum:
+                - allow
+                - forbid
+                - replace
+                default: forbid
+                type: string
+              steps:
+                description: 工作流的步骤。type 为 workflow 时必填。
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  required:
+                  - name
+                  - source
+                  properties:
+                    name:
+                      type: string
+                      pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                      description: 小写字母、数字和连字符，最长 63 个字符
+                    source:
+                      type: object
+                      required:
+                      - type
+                      properties:
+                        type:
+                          enum:
+                          - repo
+                          - image
+                          - artifact
+                          type: string
+                        repo:
+                          type: string
+                        ref:
+                          type: string
+                          description: 分支、标签或提交
+                        path:
+                          type: string
+                          description: 仓库内的子目录
+                        stack:
+                          type: string
+                          description: 技术栈提示，如 java-spring-boot、go、nextjs
+                        image:
+                          type: string
+                        pullSecret:
+                          type: object
+                          required:
+                          - credential
+                          properties:
+                            credential:
+                              type: string
+                              pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                              description: 小写字母、数字和连字符，最长 63 个字符
+                            key:
+                              type: string
+                        artifact:
+                          type: string
+                          description: 制品地址，如 jar 包
+                        runtime:
+                          type: string
+                          description: 运行时及版本，如 jdk8、jdk17
+                        command:
+                          type: array
+                          items:
+                            type: string
+                    after:
+                      type: array
+                      items:
+                        type: string
+                        pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                        description: 小写字母、数字和连字符，最长 63 个字符
+            x-kubernetes-validations:
+            - rule: self.type != 'cron' || (has(self.schedule) && has(self.source))
+              message: 定时任务必须给出 schedule 和 source
+            - rule: self.type != 'once' || has(self.source)
+              message: 一次性任务必须给出 source
+            - rule: self.type != 'workflow' || has(self.steps)
+              message: 工作流必须给出 steps
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec

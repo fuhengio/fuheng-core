@@ -1,0 +1,129 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+# 由 tools/gen_crd.py 从契约生成，请勿手改。
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: agents.fuheng.dev
+spec:
+  group: fuheng.dev
+  names:
+    kind: Agent
+    plural: agents
+    singular: agent
+    listKind: AgentList
+    shortNames:
+    - fg
+    categories:
+    - fuheng
+  scope: Namespaced
+  versions:
+  - name: v0
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+    - name: Age
+      type: date
+      jsonPath: .metadata.creationTimestamp
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            type: object
+            required:
+            - type
+            - model
+            properties:
+              type:
+                enum:
+                - business
+                - developer
+                - operations
+                type: string
+              model:
+                type: string
+                pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                description: Model 对象的名称。实际走哪个模型仍由路由策略和数据分级决定。
+              tools:
+                description: 可用的意图工具。组件动作不直接暴露，由内核编排。
+                type: array
+                x-kubernetes-list-type: set
+                items:
+                  enum:
+                  - plan
+                  - apply
+                  - status
+                  - diagnose
+                  - catalog
+                  - query
+                  type: string
+              dataAccess:
+                type: array
+                items:
+                  type: object
+                  required:
+                  - data
+                  - mode
+                  properties:
+                    data:
+                      type: string
+                      pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                      description: 小写字母、数字和连字符，最长 63 个字符
+                    mode:
+                      description: read 只读账号；write_via_branch 写操作先在数据库分支上执行，校验后合并
+                      enum:
+                      - read
+                      - write_via_branch
+                      type: string
+              sandbox:
+                description: 代码执行的沙箱。none 表示该 Agent 不能执行代码。
+                enum:
+                - microvm
+                - hardened_container
+                - none
+                default: none
+                type: string
+              approvals:
+                description: 在平台规则之上额外要求人确认的动作类别。只能加，不能减。
+                type: object
+                properties:
+                  requireHumanFor:
+                    type: array
+                    items:
+                      type: string
+              budget:
+                type: object
+                properties:
+                  tokensPerDay:
+                    type: integer
+                    minimum: 0
+                  maxToolCallsPerRun:
+                    type: integer
+                    minimum: 1
+                  maxRunDuration:
+                    type: string
+                    pattern: ^[0-9]+(ms|s|m|h|d)$
+              unattended:
+                description: 是否允许无人值守运行。无人值守期间需人确认的动作挂起排队。
+                type: boolean
+                default: false
+              instructions:
+                description: 给 Agent 的业务说明
+                type: string
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec

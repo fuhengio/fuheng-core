@@ -1,0 +1,43 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 对象在 K8s 里的命名，以及契约描述到 K8s 资源的映射规则。
+# 内核、命令行和 CRD 生成工具都以本表为准。
+apiVersion: fuheng.dev/v0
+kind: KindRegistry
+
+group: fuheng.dev
+version: v0
+
+# 简称统一以 f 开头，避免与 K8s 自带资源和常见扩展冲突。
+kinds:
+  App:        { plural: apps,        singular: app,        shortNames: [fa], scope: project }
+  Data:       { plural: data,        singular: data,       shortNames: [fd], scope: project }
+  Job:        { plural: jobs,        singular: job,        shortNames: [fj], scope: project,
+                note: "与 K8s 自带的 batch/v1 Job 同名。用 kubectl 时请写全称 jobs.fuheng.dev 或简称 fj" }
+  Route:      { plural: routes,      singular: route,      shortNames: [fr], scope: project }
+  Model:      { plural: models,      singular: model,      shortNames: [fm], scope: tenant }
+  Policy:     { plural: policies,    singular: policy,     shortNames: [fp], scope: tenant }
+  Agent:      { plural: agents,      singular: agent,      shortNames: [fg], scope: tenant }
+  Credential: { plural: credentials, singular: credential, shortNames: [fc], scope: tenant,
+                note: "原名 Secret，为避免与 K8s 自带的 Secret 混淆而改名（契约 v0.2）" }
+
+# 契约描述的 metadata 到 K8s 资源的映射
+mapping:
+  # 命名空间：f-<租户>-<项目>-<环境>。
+  # tenant 作用域的对象没有项目和环境时，放在 f-<租户> 命名空间。
+  namespace:
+    project_scope: "f-{tenant}-{project}-{env}"
+    tenant_scope: "f-{tenant}"
+    platform_scope: "fuheng-system"
+    max_length: 63
+    # 超长时：截到 54 个字符，去掉末尾的连字符，再接上"-"和完整名称 SHA-256 的前 8 位十六进制
+    on_overflow: { keep: 54, hash: sha256, hash_chars: 8 }
+  labels:
+    tenant: fuheng.dev/tenant
+    project: fuheng.dev/project
+    env: fuheng.dev/env
+  annotations:
+    aliases: fuheng.dev/aliases
+  # 写入 K8s 时一律使用严格字段校验（M0 S3：默认校验会静默删除未声明的字段）
+  field_validation: Strict
