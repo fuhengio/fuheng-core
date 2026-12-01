@@ -38,6 +38,8 @@ jobs:
       - name: 安装 k3s
         run: |
           curl -sfL https://get.k3s.io | sh -s - --write-kubeconfig-mode 644
+          # 节点注册之前 kubectl wait 会因"找不到资源"立即失败，先等节点出现
+          for i in $(seq 1 60); do sudo k3s kubectl get node -o name 2>/dev/null | grep -q node && break; sleep 2; done
           sudo k3s kubectl wait --for=condition=Ready node --all --timeout=120s
       - name: 构建并导入内核镜像
         run: sudo -E env "PATH=$PATH" CARGO_TARGET_DIR=$PWD/target bash scripts/build-kernel-image.sh
