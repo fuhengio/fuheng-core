@@ -30,11 +30,14 @@ const CRDS: &[(&str, &str)] = &[
     ("data", include_str!("../../../contract/crds/data.fuheng.dev.yaml")),
     ("jobs", include_str!("../../../contract/crds/jobs.fuheng.dev.yaml")),
     ("models", include_str!("../../../contract/crds/models.fuheng.dev.yaml")),
+    ("plans", include_str!("../../../contract/crds/plans.fuheng.dev.yaml")),
     ("policies", include_str!("../../../contract/crds/policies.fuheng.dev.yaml")),
     ("routes", include_str!("../../../contract/crds/routes.fuheng.dev.yaml")),
 ];
 const CONTRACT_REF: &str = include_str!("../../../contract/CONTRACT_REF");
 const KERNEL_MANIFEST: &str = include_str!("../../../deploy/kernel.yaml");
+/// 准入策略：谁能提交、谁能批准、谁能直接写对象（契约 planrequest Q1～Q5）
+const ADMISSION_MANIFEST: &str = include_str!("../../../deploy/admission.yaml");
 /// 参考能力包：(名称, 清单, 镜像占位符)。每个包用自己的字段管理者写入，
 /// 这样各包往共用的登记表 ConfigMap 里写各自的键时互不覆盖
 const PACKAGES: &[(&str, &str, &str)] = &[("pg-hosted", include_str!("../../../deploy/packages/pg-hosted.yaml"), "PG_HOSTED_IMAGE")];
@@ -49,6 +52,8 @@ fn resource_of(api_version: &str, kind: &str) -> Result<(ApiResource, bool)> {
         "Deployment" => ("deployments", true),
         "Service" => ("services", true),
         "ConfigMap" => ("configmaps", true),
+        "ValidatingAdmissionPolicy" => ("validatingadmissionpolicies", false),
+        "ValidatingAdmissionPolicyBinding" => ("validatingadmissionpolicybindings", false),
         "CustomResourceDefinition" => ("customresourcedefinitions", false),
         other => bail!("清单里有不认识的资源种类 {other}"),
     };
@@ -139,6 +144,10 @@ pub async fn install(client: &Client, images: &Images, crds_only: bool, no_packa
         println!("  {}", apply(client, &d, "fuheng-install").await?);
     }
     wait_deployment(client, "fuheng-kernel").await?;
+    println!("安装准入策略");
+    for d in docs(ADMISSION_MANIFEST)? {
+        println!("  {}", apply(client, &d, "fuheng-install").await?);
+    }
     if !no_packages {
         for (name, text, placeholder) in PACKAGES {
             println!("安装参考能力包 {name}（镜像 {}）", images.pg);
@@ -169,6 +178,9 @@ mod tests {
             resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
         }
         assert!(KERNEL_MANIFEST.contains("image: KERNEL_IMAGE"));
+        for d in docs(ADMISSION_MANIFEST).unwrap() {
+            resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
+        }
         for (name, text, placeholder) in PACKAGES {
             assert!(text.contains(&format!("image: {placeholder}")), "{name} 的清单缺少镜像占位符");
             let d = docs(text).unwrap();

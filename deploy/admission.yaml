@@ -1,0 +1,69 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+#
+# 准入策略（K8s 自带的 ValidatingAdmissionPolicy，不需要另起服务）。
+# 身份取自 K8s 认证后的请求，提交者和批准者无法冒用他人身份。
+
+# Q5：八个对象只能经计划变更。只放行内核；集群管理员（system:masters）保留应急权限；
+# 删除命名空间时由系统控制器清理对象，也放行
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fuheng-objects-via-plan
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [fuheng.dev]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [apps, data, jobs, routes, models, policies, agents, credentials]
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:fuheng-system:fuheng-kernel' ||
+        'system:masters' in request.userInfo.groups ||
+        (request.operation == 'DELETE' &&
+          (request.userInfo.username == 'system:kube-controller-manager' ||
+           request.userInfo.username.startsWith('system:serviceaccount:kube-system:')))
+      message: 符衡对象只能经计划变更：请用 fuheng apply 提交计划，批准后由内核执行
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fuheng-objects-via-plan
+spec:
+  policyName: fuheng-objects-via-plan
+  validationActions: [Deny]
+---
+# Q1：提交者必须是本人；Q3：批准只能由人以本人身份写入，服务账号（Agent）不能批准
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fuheng-plan-identity
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [fuheng.dev]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [plans]
+  validations:
+    - expression: "request.operation != 'CREATE' || object.spec.requestedBy == request.userInfo.username"
+      message: 计划的 requestedBy 必须是提交者本人
+    - expression: "request.operation != 'CREATE' || !has(object.spec.approval)"
+      message: 提交计划时不能同时批准
+    - expression: >-
+        request.operation != 'UPDATE' || !has(object.spec.approval) ||
+        (has(oldObject.spec.approval) && oldObject.spec.approval == object.spec.approval) ||
+        (object.spec.approval.by == request.userInfo.username &&
+         !request.userInfo.username.startsWith('system:serviceaccount:'))
+      message: 计划只能由人以本人身份批准或驳回；Agent 与服务账号不能批准
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fuheng-plan-identity
+spec:
+  policyName: fuheng-plan-identity
+  validationActions: [Deny]

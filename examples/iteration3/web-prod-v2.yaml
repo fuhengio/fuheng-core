@@ -1,0 +1,16 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 修改配置（GREETING 改为 v2）
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: web, tenant: acme, project: shop, env: prod }
+spec:
+  source: { type: image, image: "docker.io/library/nginx:1.27-alpine" }
+  ports:
+    - { name: http, port: 80 }
+  health: { path: /, startupTimeout: 60s }
+  resources: { cpu: 50m, memory: 32Mi }
+  env:
+    - { name: GREETING, value: v2 }
+  gracefulShutdown: 1s

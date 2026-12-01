@@ -4,8 +4,8 @@
 //! 符衡命令行。连接当前 kubeconfig 指向的集群（与 kubectl 相同的查找顺序）。
 
 mod credential;
-mod describe;
 mod install;
+mod plans;
 mod show;
 
 use std::{io::Read, path::PathBuf, process::ExitCode};
@@ -13,21 +13,21 @@ use std::{io::Read, path::PathBuf, process::ExitCode};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use fuheng_api::{
-    CLI_MANAGER, GROUP, KindInfo, VERSION, kinds,
+    GROUP, KindInfo, VERSION, kinds, labels,
     naming::{project_namespace, tenant_namespace},
+    plan::{DeleteRef, Plan},
 };
-use k8s_openapi::api::core::v1::Namespace;
 use kube::{
-    Client,
-    api::{Api, ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams, ValidationDirective},
+    Client, ResourceExt,
+    api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use describe::Target;
+use fuheng_api::describe::{self, Target};
 
 #[derive(Parser)]
-#[command(name = "fuheng", version, about = "符衡命令行：提交契约描述、查看状态、安装内核")]
+#[command(name = "fuheng", version, about = "符衡命令行：提交变更计划、批准、查看状态、安装内核")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -35,16 +35,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 提交描述文件（可多个，每个文件可含多份描述，用 --- 分隔；- 表示标准输入）
+    /// 提交描述文件，生成变更计划（可多个文件，每个文件可含多份描述，用 --- 分隔；- 表示标准输入）
     Apply {
         #[arg(short = 'f', long = "file", required = true)]
         files: Vec<PathBuf>,
-        /// 提交后依次等待各对象就绪
-        #[arg(long)]
-        wait: bool,
-        /// 等待的最长时间（秒）
-        #[arg(long, default_value_t = 300)]
-        timeout: u64,
+        #[command(flatten)]
+        follow: Follow,
     },
     /// 列出对象，如 fuheng get apps -t acme
     Get {
@@ -68,7 +64,7 @@ enum Cmd {
         #[arg(long, default_value_t = 300)]
         timeout: u64,
     },
-    /// 删除描述文件里的对象，或按名称删除
+    /// 删除描述文件里的对象，或按名称删除；同样经计划执行
     Delete {
         kind: Option<String>,
         name: Option<String>,
@@ -76,6 +72,13 @@ enum Cmd {
         files: Vec<PathBuf>,
         #[command(flatten)]
         scope: ScopeArgs,
+        #[command(flatten)]
+        follow: Follow,
+    },
+    /// 计划：查看、批准、驳回、等待
+    Plan {
+        #[command(subcommand)]
+        action: PlanCmd,
     },
     /// 凭证：录入值
     Credential {
@@ -96,6 +99,57 @@ enum Cmd {
         /// 只安装 CRD，不部署内核（内核在集群外运行时使用）
         #[arg(long)]
         crds_only: bool,
+    },
+}
+
+/// 提交计划之后怎么做
+#[derive(Args, Default)]
+struct Follow {
+    /// 计划需要人确认时，以当前身份直接批准（看过计划再用）
+    #[arg(long)]
+    approve: bool,
+    /// 等计划执行完；失败时会自动回滚
+    #[arg(long)]
+    wait: bool,
+    /// 等待的最长时间（秒）
+    #[arg(long, default_value_t = 600)]
+    timeout: u64,
+    /// 变更原因，写进计划
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum PlanCmd {
+    /// 列出计划
+    List {
+        #[arg(short = 't', long)]
+        tenant: Option<String>,
+    },
+    /// 查看计划的变更、风险、审批与执行进度
+    Show { id: String },
+    /// 批准计划：以当前身份批准，绑定计划的哈希
+    Approve {
+        id: String,
+        #[arg(long)]
+        comment: Option<String>,
+        /// 批准后等执行完
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+    },
+    /// 驳回计划
+    Reject {
+        id: String,
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// 等计划执行完
+    Wait {
+        id: String,
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
     },
 }
 
@@ -173,8 +227,8 @@ fn lookup(kind: &str) -> Result<&'static KindInfo> {
     })
 }
 
-/// 读取描述文件，转换成待写入的资源
-fn load_targets(files: &[PathBuf]) -> Result<Vec<Target>> {
+/// 读取描述文件：(原始描述, 转换结果)
+fn load_docs(files: &[PathBuf]) -> Result<Vec<(Value, Target)>> {
     let mut out = Vec::new();
     for f in files {
         let text = if f.as_os_str() == "-" {
@@ -190,7 +244,7 @@ fn load_targets(files: &[PathBuf]) -> Result<Vec<Target>> {
                 continue;
             }
             let t = describe::to_target(&doc).with_context(|| format!("{} 第 {} 份描述", f.display(), i + 1))?;
-            out.push(t);
+            out.push((doc, t));
         }
     }
     if out.is_empty() {
@@ -199,64 +253,69 @@ fn load_targets(files: &[PathBuf]) -> Result<Vec<Target>> {
     Ok(out)
 }
 
-/// 把 K8s 的报错整理成用户能看懂的话
-fn explain(e: kube::Error, t: &Target) -> anyhow::Error {
-    match &e {
-        kube::Error::Api(s) if s.code == 404 && s.reason == "NotFound" && s.message.contains("the server could not find") => {
-            anyhow!("集群里没有 {} 的定义，请先运行 fuheng install", t.kind.kind)
+fn load_targets(files: &[PathBuf]) -> Result<Vec<Target>> {
+    Ok(load_docs(files)?.into_iter().map(|(_, t)| t).collect())
+}
+
+fn label_of(t: &Target, key: &str) -> Option<String> {
+    t.object["metadata"]["labels"][key].as_str().map(String::from)
+}
+
+/// 提交计划并按需批准、等待。返回码：0 成功，1 失败或被驳回，3 需要人确认而未批准
+async fn submit_and_follow(client: &Client, reqs: Vec<plans::Request>, f: Follow, targets: &[Target]) -> Result<ExitCode> {
+    let user = plans::whoami(client).await?;
+    let (mut ok, mut waiting) = (true, false);
+    for req in reqs {
+        println!("提交计划：租户 {}{}，提交者 {user}", req.tenant, req.env.as_ref().map(|e| format!("，环境 {e}")).unwrap_or_default());
+        let p = plans::submit(client, &user, req, f.reason.clone()).await?;
+        let ns = p.namespace().unwrap_or_default();
+        let p = plans::wait_computed(client, &ns, &p.name_any()).await?;
+        plans::print_plan(&p);
+        let st = p.status.clone().unwrap_or_default();
+        match st.state() {
+            "rejected" => {
+                ok = false;
+                continue;
+            }
+            "succeeded" => continue,
+            "pending_approval" if f.approve => plans::decide(client, &p, &user, true, None).await?,
+            "pending_approval" => {
+                waiting = true;
+                println!("计划需要人确认，查看后执行：fuheng plan approve {}", p.name_any());
+                continue;
+            }
+            _ => {}
         }
-        kube::Error::Api(s) => match undeclared_field(&s.message) {
-            Some(field) => anyhow!("{} 被拒绝：描述里有契约未定义的字段 {field}，请检查拼写", t.display()),
-            None => anyhow!("{} 被拒绝：{}", t.display(), s.message),
-        },
-        _ => anyhow!("{} 提交失败：{e}", t.display()),
+        if f.wait {
+            ok &= plans::wait_done(client, &p, f.timeout).await?;
+        }
     }
-}
-
-/// 从服务端应用的报错里取出未声明的字段路径，如 ".spec.replica: field not declared in schema"
-fn undeclared_field(msg: &str) -> Option<String> {
-    let fields: Vec<&str> = msg
-        .split(['(', ')', ',', ';'])
-        .filter_map(|part| part.trim().strip_suffix(": field not declared in schema"))
-        .map(|f| f.rsplit(' ').next().unwrap_or(f))
-        .collect();
-    (!fields.is_empty()).then(|| fields.join("、"))
-}
-
-async fn ensure_namespace(client: &Client, t: &Target, done: &mut Vec<String>) -> Result<()> {
-    if done.contains(&t.namespace) {
-        return Ok(());
+    if f.wait && ok && !waiting {
+        // 计划成功意味着各对象已通过执行后的核对；这里补充显示访问地址等信息
+        let refs: Vec<_> = targets.iter().map(|t| (t.kind, t.namespace.clone(), t.name.clone())).collect();
+        show::wait_refs(client, &refs, 10).await?;
     }
-    let nss: Api<Namespace> = Api::all(client.clone());
-    let mut body = json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": t.namespace } });
-    if !t.namespace_labels.is_empty() {
-        body["metadata"]["labels"] = json!(t.namespace_labels);
-    }
-    nss.patch(&t.namespace, &PatchParams::apply(CLI_MANAGER), &Patch::Apply(&body))
-        .await
-        .with_context(|| format!("创建命名空间 {} 失败", t.namespace))?;
-    done.push(t.namespace.clone());
-    Ok(())
+    Ok(if !ok {
+        ExitCode::FAILURE
+    } else if waiting && f.wait {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
-        Cmd::Apply { files, wait, timeout } => {
-            let targets = load_targets(&files)?;
+        Cmd::Apply { files, follow } => {
+            let docs = load_docs(&files)?;
             let client = client().await?;
-            let mut pp = PatchParams::apply(CLI_MANAGER);
-            pp.field_validation = Some(ValidationDirective::Strict);
-            let mut nss = Vec::new();
-            for t in &targets {
-                ensure_namespace(&client, t, &mut nss).await?;
-                let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), &t.namespace, &api_resource(t.kind));
-                api.patch(&t.name, &pp, &Patch::Apply(&t.object)).await.map_err(|e| explain(e, t))?;
-                println!("已提交 {}（命名空间 {}）", t.display(), t.namespace);
+            let mut desired = Vec::new();
+            for (doc, t) in &docs {
+                let tenant = label_of(t, labels::TENANT).ok_or_else(|| anyhow!("{} 是平台级对象，暂不支持经命令行提交", t.display()))?;
+                desired.push((tenant, label_of(t, labels::ENV).filter(|_| t.kind.scope == fuheng_api::Scope::Project), doc.clone()));
             }
-            if wait {
-                return wait_all(&client, &targets, timeout).await;
-            }
-            Ok(ExitCode::SUCCESS)
+            let targets: Vec<Target> = docs.into_iter().map(|(_, t)| t).collect();
+            submit_and_follow(&client, plans::group(desired, vec![]), follow, &targets).await
         }
         Cmd::Get { kind, name, scope } => {
             let kind = lookup(&kind)?;
@@ -287,14 +346,69 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Delete { kind, name, files, scope } => {
+        Cmd::Delete { kind, name, files, scope, follow } => {
             let client = client().await?;
-            for (k, ns, n) in resolve_refs(kind, name, &files, &scope)? {
-                let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), &ns, &api_resource(k));
-                match api.delete(&n, &DeleteParams::foreground()).await {
-                    Ok(_) => println!("已删除 {} {n}（命名空间 {ns}），其下的工作负载随之清理", k.kind),
-                    Err(kube::Error::Api(s)) if s.code == 404 => println!("{} {n} 不存在（命名空间 {ns}）", k.kind),
-                    Err(e) => return Err(e).with_context(|| format!("删除 {} {n} 失败", k.kind)),
+            let mut dels = Vec::new();
+            if !files.is_empty() {
+                if kind.is_some() {
+                    bail!("-f 与种类、名称不能同时使用");
+                }
+                for t in load_targets(&files)? {
+                    let tenant =
+                        label_of(&t, labels::TENANT).ok_or_else(|| anyhow!("{} 是平台级对象，暂不支持经命令行删除", t.display()))?;
+                    let project_scoped = t.kind.scope == fuheng_api::Scope::Project;
+                    let d = DeleteRef {
+                        kind: t.kind.kind.into(),
+                        name: t.name.clone(),
+                        project: label_of(&t, labels::PROJECT).filter(|_| project_scoped),
+                        env: label_of(&t, labels::ENV).filter(|_| project_scoped),
+                    };
+                    dels.push((tenant, d));
+                }
+            } else {
+                let (Some(kind), Some(name)) = (kind, name) else {
+                    bail!("请给出种类和名称（如 app web -t acme -p shop -e dev），或用 -f 指定描述文件");
+                };
+                let k = lookup(&kind)?;
+                let tenant = scope.tenant.clone().ok_or_else(|| anyhow!("请用 -t 指定租户"))?;
+                let project_scoped = k.scope == fuheng_api::Scope::Project;
+                if project_scoped && (scope.project.is_none() || scope.env.is_none()) {
+                    bail!("{} 归属到项目和环境，请同时指定 -p 和 -e", k.kind);
+                }
+                dels.push((tenant, DeleteRef { kind: k.kind.into(), name, project: scope.project.clone(), env: scope.env.clone() }));
+            }
+            submit_and_follow(&client, plans::group(vec![], dels), follow, &[]).await
+        }
+        Cmd::Plan { action } => {
+            let client = client().await?;
+            match action {
+                PlanCmd::List { tenant } => {
+                    let api: Api<Plan> = match &tenant {
+                        Some(t) => Api::namespaced(client, &fuheng_api::naming::tenant_namespace(t)),
+                        None => Api::all(client),
+                    };
+                    plans::print_list(&api.list(&ListParams::default()).await?.items);
+                }
+                PlanCmd::Show { id } => plans::print_plan(&plans::find(&client, &id).await?),
+                PlanCmd::Approve { id, comment, wait, timeout } => {
+                    let p = plans::find(&client, &id).await?;
+                    plans::print_plan(&p);
+                    let user = plans::whoami(&client).await?;
+                    plans::decide(&client, &p, &user, true, comment).await?;
+                    if wait && !plans::wait_done(&client, &p, timeout).await? {
+                        return Ok(ExitCode::FAILURE);
+                    }
+                }
+                PlanCmd::Reject { id, comment } => {
+                    let p = plans::find(&client, &id).await?;
+                    let user = plans::whoami(&client).await?;
+                    plans::decide(&client, &p, &user, false, comment).await?;
+                }
+                PlanCmd::Wait { id, timeout } => {
+                    let p = plans::find(&client, &id).await?;
+                    if !plans::wait_done(&client, &p, timeout).await? {
+                        return Ok(ExitCode::FAILURE);
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -333,11 +447,6 @@ fn resolve_refs(
     Ok(vec![(k, ns, name)])
 }
 
-async fn wait_all(client: &Client, targets: &[Target], timeout: u64) -> Result<ExitCode> {
-    let refs: Vec<_> = targets.iter().map(|t| (t.kind, t.namespace.clone(), t.name.clone())).collect();
-    Ok(if show::wait_refs(client, &refs, timeout).await? { ExitCode::SUCCESS } else { ExitCode::FAILURE })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,15 +466,10 @@ mod tests {
     }
 
     #[test]
-    fn undeclared_field_message() {
-        let m = "failed to create typed patch object (f-acme-shop-dev/typo; fuheng.dev/v0, Kind=App): .spec.replica: field not declared in schema";
-        assert_eq!(undeclared_field(m).as_deref(), Some(".spec.replica"));
-        assert_eq!(undeclared_field("spec.replicas: Invalid value"), None);
-    }
-
-    #[test]
     fn cli_parses() {
-        Cli::try_parse_from(["fuheng", "apply", "-f", "a.yaml", "--wait"]).unwrap();
+        Cli::try_parse_from(["fuheng", "apply", "-f", "a.yaml", "--wait", "--approve"]).unwrap();
+        Cli::try_parse_from(["fuheng", "plan", "approve", "plan-abc123456789", "--wait"]).unwrap();
+        Cli::try_parse_from(["fuheng", "delete", "app", "web", "-t", "acme", "-p", "shop", "-e", "dev", "--approve"]).unwrap();
         Cli::try_parse_from(["fh", "get", "fa", "-t", "acme", "-p", "demo", "-e", "prod"]).unwrap();
         assert!(Cli::try_parse_from(["fuheng", "get", "fa", "-t", "acme", "-n", "x"]).is_err(), "-n 与 -t 互斥");
     }

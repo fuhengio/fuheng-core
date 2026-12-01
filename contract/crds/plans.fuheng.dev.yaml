@@ -1,0 +1,598 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+# 由 tools/gen_crd.py 从契约生成，请勿手改。
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: plans.fuheng.dev
+spec:
+  group: fuheng.dev
+  names:
+    kind: Plan
+    plural: plans
+    singular: plan
+    listKind: PlanList
+    shortNames:
+    - fpl
+    categories:
+    - fuheng
+  scope: Namespaced
+  versions:
+  - name: v0
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Status
+      type: string
+      jsonPath: .status.status
+    - name: Risk
+      type: string
+      jsonPath: .status.risk.level
+    - name: Approval
+      type: string
+      jsonPath: .status.approval.mode
+    - name: Age
+      type: date
+      jsonPath: .metadata.creationTimestamp
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: "计划在 K8s 里的载体 plans.fuheng.dev（MVP 阶段；版本历史库就绪后迁出）。\nspec 是提交者写的变更请求；status 是内核生成的计划（字段见 plan.schema.yaml）与执行进度，只有内核能写。\n一个计划只涉及一个租户的一个环境；租户级对象（如凭证）可以随任一环境的计划提交。\n语义规则（由准入策略与内核执行）：\n\
+              \  Q1  requestedBy 必须等于提交者在 K8s 中的身份\n  Q2  desired、delete、requestedBy 提交后不可修改；要改就提交新的计划\n  Q3  approval 只能由人以本人身份写入：by 等于写入者身份，且写入者不是服务账号（Agent 不能批准）\n  Q4  approval.hash 必须等于 status.hash，批准的就是这一份计划；不等则不执行\n\
+              \  Q5  只有内核的身份可以直接写入八个对象；其他身份只能经计划变更（集群管理员保留应急权限）\n"
+            type: object
+            required:
+            - requestedBy
+            anyOf:
+            - required:
+              - desired
+            - required:
+              - delete
+            properties:
+              requestedBy:
+                type: string
+                minLength: 1
+                description: 提交者在 K8s 中的身份
+              reason:
+                type: string
+                description: 变更原因，业务语言
+              desired:
+                description: 要创建或更新的对象描述，内容与 fuheng apply 的描述文件相同
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+              delete:
+                description: 要删除的对象
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  required:
+                  - kind
+                  - name
+                  properties:
+                    kind:
+                      enum:
+                      - App
+                      - Data
+                      - Model
+                      - Job
+                      - Route
+                      - Policy
+                      - Agent
+                      - Credential
+                      type: string
+                    name:
+                      type: string
+                      pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                      description: 小写字母、数字和连字符，最长 63 个字符
+                    project:
+                      type: string
+                      pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                      description: 小写字母、数字和连字符，最长 63 个字符
+                    env:
+                      enum:
+                      - dev
+                      - preview
+                      - prod
+                      type: string
+              approval:
+                type: object
+                required:
+                - decision
+                - hash
+                - by
+                properties:
+                  decision:
+                    enum:
+                    - approve
+                    - reject
+                    type: string
+                  hash:
+                    type: string
+                    pattern: ^sha256:[0-9a-f]{64}$
+                  by:
+                    type: string
+                    minLength: 1
+                  comment:
+                    type: string
+            x-kubernetes-validations:
+            - rule: self.requestedBy == oldSelf.requestedBy
+              message: requestedBy 提交后不可修改
+            - rule: has(self.desired) == has(oldSelf.desired) && (!has(self.desired) || self.desired == oldSelf.desired)
+              message: desired 提交后不可修改，请提交新的计划
+            - rule: has(self.delete) == has(oldSelf.delete) && (!has(self.delete) || self.delete == oldSelf.delete)
+              message: delete 提交后不可修改，请提交新的计划
+            - rule: '!has(oldSelf.approval) || (has(self.approval) && self.approval == oldSelf.approval)'
+              message: 批准或驳回一经写入不可更改
+          status:
+            type: object
+            properties:
+              id:
+                type: string
+                pattern: ^plan-[0-9a-z]{8,}$
+              hash:
+                type: string
+                pattern: ^sha256:[0-9a-f]{64}$
+                description: 计划内容（除 approval 和 status、步骤状态以外）的哈希。审批绑定这个值。
+              scope:
+                type: object
+                properties:
+                  tenant:
+                    type: string
+                    pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                    description: 小写字母、数字和连字符，最长 63 个字符
+                  project:
+                    type: string
+                    pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                    description: 小写字母、数字和连字符，最长 63 个字符
+                  env:
+                    enum:
+                    - dev
+                    - preview
+                    - prod
+                    type: string
+                  scope:
+                    enum:
+                    - platform
+                    type: string
+                oneOf:
+                - required:
+                  - tenant
+                - required:
+                  - scope
+              createdAt:
+                type: string
+                pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$
+                description: RFC 3339 时间
+              expiresAt:
+                type: string
+                pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$
+                description: 有效期。过期后作废，需重新生成并重新审批。
+              createdBy:
+                type: object
+                required:
+                - type
+                - id
+                properties:
+                  type:
+                    enum:
+                    - human
+                    - agent
+                    - system
+                    type: string
+                  id:
+                    type: string
+                  onBehalfOf:
+                    type: string
+                    description: Agent 所代表的用户
+                  harness:
+                    enum:
+                    - native
+                    - external
+                    type: string
+              preconditions:
+                description: 执行前重新核对的前提。任一项不成立则计划作废。
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  required:
+                  - type
+                  - expected
+                  properties:
+                    type:
+                      enum:
+                      - object_version
+                      - resource_available
+                      - price_book_version
+                      - provider_version
+                      type: string
+                    object:
+                      type: object
+                      required:
+                      - kind
+                      - name
+                      properties:
+                        project:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                        kind:
+                          enum:
+                          - App
+                          - Data
+                          - Model
+                          - Job
+                          - Route
+                          - Policy
+                          - Agent
+                          - Credential
+                          type: string
+                        name:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                    expected:
+                      type: string
+              changes:
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  required:
+                  - object
+                  - op
+                  - summary
+                  properties:
+                    object:
+                      type: object
+                      required:
+                      - kind
+                      - name
+                      properties:
+                        project:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                        kind:
+                          enum:
+                          - App
+                          - Data
+                          - Model
+                          - Job
+                          - Route
+                          - Policy
+                          - Agent
+                          - Credential
+                          type: string
+                        name:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                    op:
+                      enum:
+                      - create
+                      - update
+                      - delete
+                      type: string
+                    fromVersion:
+                      type: integer
+                      minimum: 0
+                    toVersion:
+                      type: integer
+                      minimum: 1
+                    summary:
+                      type: string
+                      description: 业务语言的变更说明
+              steps:
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  required:
+                  - id
+                  - actionClass
+                  - object
+                  - idempotencyKey
+                  - status
+                  properties:
+                    id:
+                      type: string
+                      pattern: ^s[0-9]+$
+                    actionClass:
+                      type: string
+                    provider:
+                      type: string
+                      pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                      description: 小写字母、数字和连字符，最长 63 个字符
+                    action:
+                      type: string
+                    object:
+                      type: object
+                      required:
+                      - kind
+                      - name
+                      properties:
+                        project:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                        kind:
+                          enum:
+                          - App
+                          - Data
+                          - Model
+                          - Job
+                          - Route
+                          - Policy
+                          - Agent
+                          - Credential
+                          type: string
+                        name:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                    idempotencyKey:
+                      type: string
+                      minLength: 8
+                    after:
+                      type: array
+                      items:
+                        type: string
+                        pattern: ^s[0-9]+$
+                    status:
+                      enum:
+                      - pending
+                      - running
+                      - succeeded
+                      - failed
+                      - skipped
+                      - rolled_back
+                      type: string
+                    operationId:
+                      type: string
+                      description: 提供者返回的操作编号，用于续跑
+              impact:
+                type: object
+                required:
+                - objects
+                - downtime
+                properties:
+                  objects:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                      - kind
+                      - name
+                      properties:
+                        project:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                        kind:
+                          enum:
+                          - App
+                          - Data
+                          - Model
+                          - Job
+                          - Route
+                          - Policy
+                          - Agent
+                          - Credential
+                          type: string
+                        name:
+                          type: string
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                          description: 小写字母、数字和连字符，最长 63 个字符
+                  downtime:
+                    type: string
+                    description: 预计中断，如 "无"、"约 30 秒"
+                  dataEgress:
+                    type: boolean
+                    description: 是否有数据发往平台之外
+                  notes:
+                    type: string
+              cost:
+                type: object
+                required:
+                - priced
+                - usageDelta
+                properties:
+                  priced:
+                    description: 是否有价目表可用。为 false 时只给用量，不给金额。
+                    type: boolean
+                  currency:
+                    type: string
+                  monthlyDelta:
+                    type: number
+                  priceBookVersion:
+                    type: string
+                  usageDelta:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                      - item
+                      - quantity
+                      properties:
+                        item:
+                          enum:
+                          - cpu_core_seconds
+                          - memory_gb_hours
+                          - gpu_card_seconds
+                          - storage_local_gb_hours
+                          - storage_object_hot_gb_hours
+                          - storage_object_cold_gb_hours
+                          - storage_backup_gb_hours
+                          - network_egress_gb
+                          - ingress_requests
+                          - model_input_tokens
+                          - model_output_tokens
+                          - agent_runs
+                          - agent_tool_calls
+                          - sandbox_seconds
+                          - build_seconds
+                          - artifact_storage_gb_hours
+                          - external_harness_egress_bytes
+                          type: string
+                        quantity:
+                          type: number
+                        per:
+                          enum:
+                          - month
+                          - once
+                          default: month
+                          type: string
+                  basis:
+                    type: string
+                    description: 估算依据
+              risk:
+                type: object
+                required:
+                - level
+                - cumulativeScore
+                - escalated
+                properties:
+                  level:
+                    enum:
+                    - low
+                    - mid
+                    - high
+                    type: string
+                  cumulativeScore:
+                    type: integer
+                    minimum: 0
+                    description: 按动作链累计规则算出的分值
+                  escalated:
+                    type: boolean
+                    description: 是否因累计而升级为需确认
+              rollback:
+                type: object
+                required:
+                - method
+                properties:
+                  method:
+                    enum:
+                    - snapshot
+                    - reverse_plan
+                    - none
+                    type: string
+                  snapshotRef:
+                    type: string
+                  note:
+                    type: string
+              approval:
+                type: object
+                required:
+                - mode
+                properties:
+                  mode:
+                    enum:
+                    - auto
+                    - policy
+                    - human
+                    type: string
+                  approvedBy:
+                    type: object
+                    required:
+                    - type
+                    - id
+                    properties:
+                      type:
+                        enum:
+                        - human
+                        - agent
+                        - system
+                        type: string
+                      id:
+                        type: string
+                      onBehalfOf:
+                        type: string
+                        description: Agent 所代表的用户
+                      harness:
+                        enum:
+                        - native
+                        - external
+                        type: string
+                  approvedAt:
+                    type: string
+                    pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$
+                    description: RFC 3339 时间
+                  approvedHash:
+                    type: string
+                    pattern: ^sha256:[0-9a-f]{64}$
+                  channel:
+                    enum:
+                    - console
+                    - im
+                    description: 审批走平台自己的通道
+                    type: string
+              status:
+                enum:
+                - draft
+                - pending_approval
+                - approved
+                - rejected
+                - expired
+                - superseded
+                - executing
+                - succeeded
+                - failed
+                - rolling_back
+                - rolled_back
+                - frozen
+                type: string
+              rollbackOf:
+                description: 如果本计划是某个计划的回滚，这里是原计划的 id。回滚计划本身不再自动回滚。
+                type: string
+                pattern: ^plan-[0-9a-z]{8,}$
+              message:
+                type: string
+              observedGeneration:
+                type: integer
+                minimum: 0
+              rollbackPlan:
+                type: string
+                description: 失败后内核生成的回滚计划编号
+              stepStartedAt:
+                type: string
+                pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$
+                description: 当前步骤开始执行的时间，用于判断超时
+              snapshot:
+                description: 执行前各对象的上一版描述，回滚时按原样恢复；previous 为空表示执行前不存在
+                type: array
+                items:
+                  type: object
+                  required:
+                  - object
+                  properties:
+                    object:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                        name:
+                          type: string
+                        project:
+                          type: string
+                        env:
+                          type: string
+                    previous:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec

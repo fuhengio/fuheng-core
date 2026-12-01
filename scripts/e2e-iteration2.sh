@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # M1 迭代 2 端到端验收：参考能力包装进来，App 声明依赖一个 PostgreSQL 并自动连上；凭证走 Credential。
+# 迭代 3 起每次提交都生成计划；这里以测试者本人身份批准（--approve）。
 # 前提：已运行 scripts/build-kernel-image.sh；KUBECONFIG 指向测试集群（会删除并重建 f-acme、f-acme-shop-dev 命名空间）。
 # 用法：bash scripts/e2e-iteration2.sh
 set -uo pipefail
@@ -41,8 +42,18 @@ check "提供者登记表里有 data.relational.postgres" "[ -n \"\$(kubectl -n 
 
 step "2. 提交数据对象和依赖它的应用，等待就绪"
 t0=$(date +%s.%N)
-$FH apply -f $EX/orders.yaml --wait --timeout 420
+$FH apply -f $EX/orders.yaml --approve --wait --timeout 420
 rc=$?
+if [ $rc -ne 0 ]; then
+  # 诊断信息：集群里的数据库实例与能力包的现状
+  echo "---- 诊断 ----"
+  kubectl get pods -A -o wide | grep -E 'f-acme|fuheng-system'
+  kubectl -n f-acme describe pod pg-shared-0 2>&1 | tail -25
+  kubectl -n f-acme logs pg-shared-0 --tail=30 2>&1
+  kubectl -n fuheng-system logs deploy/pg-hosted --tail=30 2>&1
+  kubectl get pvc -A 2>&1 | grep -E 'f-acme|NAME'
+  echo "---- 诊断结束 ----"
+fi
 check "Data orders-db 与 App orders-api 都就绪（用时 $(since "$t0") 秒，含首次创建共用集群）" "[ $rc -eq 0 ]"
 check "orders-db 放在租户共用集群 pg-shared.f-acme.svc" "[ \"\$(jp $NS data orders-db '{.status.endpoint.host}')\" = pg-shared.f-acme.svc ]"
 check "实例编号由内核分配（d- 加对象 UID）" "[ \"\$(jp $NS data orders-db '{.status.instanceId}')\" = d-\$(jp $NS data orders-db '{.metadata.uid}') ]"
@@ -59,7 +70,7 @@ $FH get data -t acme -p shop -e dev
 
 step "3. 指定账号与独立实例；应用同时用 credentialRef 引用口令"
 t0=$(date +%s.%N)
-$FH apply -f $EX/reports.yaml --wait --timeout 420
+$FH apply -f $EX/reports.yaml --approve --wait --timeout 420
 rc=$?
 check "Credential、Data、App 依次就绪（用时 $(since "$t0") 秒，含创建独立集群）" "[ $rc -eq 0 ]"
 check "reports-db 是独立集群，放在项目命名空间" "jp $NS data reports-db '{.status.endpoint.host}' | grep -qE '^pg-[0-9a-f]{8}\.$NS\.svc$'"
@@ -69,7 +80,7 @@ for i in $(seq 1 30); do kubectl -n $NS logs "$P" 2>/dev/null | grep -q "connect
 check "应用以凭证里的账号 reports_account 连上" "kubectl -n $NS logs $P | grep -q 'connected as reports_account'"
 
 step "4. 共用集群里各库互相隔离"
-$FH apply -f $EX/audit.yaml --wait --timeout 300 >/dev/null
+$FH apply -f $EX/audit.yaml --approve --wait --timeout 300 >/dev/null
 AUDIT=$(jp $NS data audit-db '{.status.endpoint.database}')
 P=$(apppod orders-api)
 out=$(kubectl -n $NS exec "$P" -- sh -c "PGPASSWORD=\$FUHENG_ORDERS_DB_PASSWORD psql -h \$FUHENG_ORDERS_DB_HOST -U \$FUHENG_ORDERS_DB_USERNAME -d $AUDIT -c 'SELECT 1'" 2>&1; true)
@@ -81,7 +92,7 @@ step "5. 凭证轮换：版本号加一"
 OLD_HASH=$(jp $NS deploy reports '{.spec.template.metadata.annotations.fuheng\.dev/env-hash}')
 OLD_PW=$(kubectl -n f-acme get secret fuheng-cred-reports-account -o jsonpath='{.data.password}')
 t0=$(date +%s.%N)
-$FH apply -f $EX/reports-rotated.yaml >/dev/null
+$FH apply -f $EX/reports-rotated.yaml --approve >/dev/null
 for i in $(seq 1 180); do
   h=$(jp $NS deploy reports '{.spec.template.metadata.annotations.fuheng\.dev/env-hash}')
   [ -n "$h" ] && [ "$h" != "$OLD_HASH" ] && [ "$(jp $NS app reports '{.status.phase}')" = Running ] && [ "$(jp $NS app reports '{.status.readyReplicas}')" = 1 ] && break
@@ -95,9 +106,10 @@ for i in $(seq 1 30); do kubectl -n $NS logs "$P" 2>/dev/null | grep -q "connect
 check "新 Pod 用新口令连上数据库" "kubectl -n $NS logs $P | grep -q 'connected as reports_account'"
 
 step "6. 录入型凭证"
-$FH apply -f $EX/legacy-credential.yaml >/dev/null
+$FH apply -f $EX/legacy-credential.yaml --approve --wait >/dev/null
 for i in $(seq 1 20); do [ "$(jp f-acme credential legacy-api '{.status.phase}')" = Pending ] && break; sleep 0.5; done
 check "未录入前为 Pending，并提示怎么录入" "jp f-acme credential legacy-api '{.status.message}' | grep -q 'fuheng credential set legacy-api -t acme'"
+check "录入型凭证经计划创建（租户级对象没有环境，按 prod 判定为需人确认）" "kubectl -n f-acme get plans -o json | grep -q 'secret.create'"
 check "录入时键名不对被拒绝" "! printf 'wrong=1\n' | $FH credential set legacy-api -t acme >/dev/null 2>&1"
 printf '# 示例令牌\ntoken=example-token-value\n' | $FH credential set legacy-api -t acme
 for i in $(seq 1 20); do [ "$(jp f-acme credential legacy-api '{.status.phase}')" = Running ] && break; sleep 0.5; done
@@ -105,14 +117,14 @@ check "录入后变为 Running" "[ \"\$(jp f-acme credential legacy-api '{.statu
 check "生成型凭证不能手工录入" "! printf 'password=x\n' | $FH credential set reports-account -t acme >/dev/null 2>&1"
 
 step "7. 做不到的写法如实报告"
-$FH apply -f $EX/unsupported-data.yaml --wait --timeout 30 >/dev/null; rc=$?
-check "没有能力包的协议（mysql）：Unsupported" "[ $rc -ne 0 ] && jp $NS data legacy-mysql '{.status.message}' | grep -q '没有提供 data.relational（协议 mysql）的能力包'"
-check "多副本与备份：Unsupported，一次列全" "[ \"\$(jp $NS data ha-db '{.status.phase}')\" = Unsupported ] && jp $NS data ha-db '{.status.message}' | grep -q backup && jp $NS data ha-db '{.status.message}' | grep -q replicas.min"
-$FH delete -f $EX/unsupported-data.yaml >/dev/null
+out=$($FH apply -f $EX/unsupported-data.yaml --approve --wait --timeout 30 2>&1); rc=$?; echo "$out" | sed 's/^/    /'
+check "没有能力包的协议（mysql）：生成计划时被拒绝" "[ $rc -ne 0 ] && grep -q '没有提供 data.relational（协议 mysql）的能力包' <<<\"\$out\""
+check "多副本与备份：原因一次列全" "grep -q backup <<<\"\$out\" && grep -q replicas.min <<<\"\$out\""
+check "被拒绝的计划没有创建任何对象" "! kubectl -n $NS get data legacy-mysql ha-db >/dev/null 2>&1"
 
 step "8. 删除：保留数据"
-$FH delete app orders-api -t acme -p shop -e dev >/dev/null
-$FH delete data orders-db -t acme -p shop -e dev
+$FH delete app orders-api -t acme -p shop -e dev --approve --wait --timeout 300 >/dev/null
+$FH delete data orders-db -t acme -p shop -e dev --approve --wait --timeout 300
 for i in $(seq 1 60); do kubectl -n $NS get data orders-db >/dev/null 2>&1 || break; sleep 1; done
 check "Data 删除完成（能力包已释放实例）" "! kubectl -n $NS get data orders-db >/dev/null 2>&1"
 check "库 $DB 仍在（keep_data）" "[ \"\$(admin_sql \"SELECT count(*) FROM pg_database WHERE datname='$DB'\")\" = 1 ]"
@@ -138,8 +150,8 @@ done
 kubectl top pod -n f-acme --no-headers 2>/dev/null | awk '{print "  共用 PostgreSQL 集群 " $1 "：CPU " $2 "，内存 " $3}'
 
 step "清理"
-for d in reports-db audit-db; do $FH delete data $d -t acme -p shop -e dev >/dev/null 2>&1; done
-$FH delete app reports -t acme -p shop -e dev >/dev/null 2>&1
+$FH delete app reports -t acme -p shop -e dev --approve --wait --timeout 300 >/dev/null 2>&1
+for d in reports-db audit-db; do $FH delete data $d -t acme -p shop -e dev --approve --wait --timeout 300 >/dev/null 2>&1; done
 echo
 echo "通过 $pass 项，失败 $fail 项"
 [ $fail -eq 0 ]

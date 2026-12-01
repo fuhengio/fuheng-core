@@ -7,11 +7,14 @@
 //! 这里只建模内核实际读取的字段；未建模的字段在反序列化时忽略，不会丢失，
 //! 因为内核从不整体回写 spec。
 
+pub mod actions;
 pub mod app;
 pub mod data;
+pub mod describe;
 pub mod keystore;
 pub mod kinds;
 pub mod naming;
+pub mod plan;
 pub mod status;
 pub mod units;
 

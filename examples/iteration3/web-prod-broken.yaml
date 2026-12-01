@@ -1,0 +1,16 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 发布一个起不来的版本（镜像名不合法）：执行后的核对失败，自动回滚到上一版
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: web, tenant: acme, project: shop, env: prod }
+spec:
+  source: { type: image, image: "docker.io/library/NGINX:bad" }
+  ports:
+    - { name: http, port: 80 }
+  health: { path: /, startupTimeout: 60s }
+  resources: { cpu: 50m, memory: 32Mi }
+  env:
+    - { name: GREETING, value: v4 }
+  gracefulShutdown: 1s

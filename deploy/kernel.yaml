@@ -15,21 +15,21 @@ metadata:
   name: fuheng-kernel
   namespace: fuheng-system
 ---
-# 内核的权限：读写 App、Data、Credential 及其状态（Data 要加删除保护和注解），
-# 管理 App 名下的 Deployment、Service，读写密钥库里的 Secret，读提供者登记表，只读 Pod
+# 内核的权限：生成并执行计划，写入八个对象（经计划；准入策略只放行内核与集群管理员），
+# 管理 App 名下的 Deployment、Service，读写密钥库里的 Secret，读提供者登记表，建项目命名空间，只读 Pod
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: fuheng-kernel
 rules:
   - apiGroups: [fuheng.dev]
-    resources: [apps, credentials]
-    verbs: [get, list, watch]
+    resources: [apps, data, jobs, routes, models, policies, agents, credentials]
+    verbs: [get, list, watch, create, patch, update, delete]
   - apiGroups: [fuheng.dev]
-    resources: [data]
-    verbs: [get, list, watch, patch, update]
+    resources: [plans]
+    verbs: [get, list, watch, create]
   - apiGroups: [fuheng.dev]
-    resources: [apps/status, data/status, credentials/status]
+    resources: [apps/status, data/status, credentials/status, plans/status]
     verbs: [get, patch, update]
   - apiGroups: [""]
     resources: [secrets]
@@ -38,6 +38,9 @@ rules:
     resources: [configmaps]
     resourceNames: [fuheng-providers]
     verbs: [get]
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, create, patch]
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [get, list, watch, create, patch, update, delete]

@@ -1,0 +1,11 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 租户收紧审批：开发环境发布应用也要人确认。Policy 只能收紧，不能放宽（R7）
+apiVersion: fuheng.dev/v0
+kind: Policy
+metadata: { name: dev-needs-review, tenant: acme }
+spec:
+  type: approval
+  approvals:
+    - { actionClass: app.deploy, env: dev, require: human }

@@ -30,7 +30,12 @@ use kube::{
 
 use crate::store::OpError;
 
+/// 默认的 PostgreSQL 镜像；私有化或离线部署时用环境变量 PG_IMAGE 指向内部镜像仓库
 pub const IMAGE: &str = "docker.io/library/postgres:17-alpine";
+
+pub fn image() -> String {
+    std::env::var("PG_IMAGE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| IMAGE.to_string())
+}
 pub const ENGINE_VERSION: &str = "17";
 pub const PORT: i32 = 5432;
 pub const MANAGER: &str = "fuheng-pg-hosted";
@@ -129,7 +134,7 @@ pub async fn ensure(client: &Client, c: &ClusterSpec) -> Result<String, OpError>
                     termination_grace_period_seconds: Some(30),
                     containers: vec![Container {
                         name: "postgres".into(),
-                        image: Some(IMAGE.into()),
+                        image: Some(image()),
                         // 微型档友好的参数；连接数与共享缓冲区按小机器取值
                         args: Some(["-c", "max_connections=100", "-c", "shared_buffers=32MB"].map(String::from).to_vec()),
                         env: Some(vec![

@@ -1,0 +1,220 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 动作类别表。动作的风险等级、是否走计划、审批方式、可回滚性全部由本表规定，
+# 提供者清单和计划都不得自报这些属性。
+#
+# 对应架构文档 5.1、5.2、6.4、10.4，以及闸门 G09。
+apiVersion: fuheng.dev/v0
+kind: ActionClassRegistry
+
+# 字段说明
+#   kind             recovery 恢复类：不改描述，不走计划
+#                    adjust   区间内调整：在描述声明的区间内变化，不走计划
+#                    change   改变期望状态：必须先改描述并走计划
+#   risk_level       low / mid / high
+#   plan_required    是否必须生成计划
+#   approval         auto 自动执行；policy 由 Policy 决定，没有匹配的规则时按 policy_default；human 必须人确认
+#   reversibility    reversible 可回滚；conditional 有条件可回滚；restore_only 只能整体回档；
+#                    irreversible 不可回滚；no_snapshot 不支持快照
+#   standard_action  不走计划的类别由平台规定动作名和参数，提供者不得自定义
+#   bounds           频率上限。数值为暂定值，阶段 0 实测后确定
+#   kernel_prechecks 内核在调用提供者之前自己核对的前提
+#   post_checks      内核在动作完成之后自己核对的结果（在通用核对项之外）
+
+classes:
+  # ---------- 恢复类：白名单，仅此三种 ----------
+  - id: recover.restart
+    title: 重启实例
+    kind: recovery
+    risk_level: low
+    plan_required: false
+    approval: auto
+    reversibility: reversible
+    standard_action: { name: restart, params: [] }
+    bounds: { max_per_object_per_hour: 6 }
+
+  - id: recover.failover
+    title: 切换到已有的健康副本
+    kind: recovery
+    risk_level: mid
+    plan_required: false
+    approval: auto
+    reversibility: reversible
+    standard_action: { name: failover, params: [target_replica] }
+    bounds: { max_per_object_per_hour: 3 }
+    kernel_prechecks:
+      - 调用 Health 读取各副本状态，目标副本必须在动作发起之前就已存在
+      - 目标副本状态为健康
+      - 目标副本的复制延迟不超过该对象 RPO 允许的范围；提供者不报告延迟时不得自动切换
+      - 记录切换前主副本和目标副本的复制位点
+    post_checks:
+      - 新的主副本的复制位点不早于切换前记录的目标副本位点
+      - 切换后再次调用 Health，实例状态为健康
+
+  - id: recover.replenish_replica
+    title: 在期望副本数以内补建副本
+    kind: recovery
+    risk_level: low
+    plan_required: false
+    approval: auto
+    reversibility: reversible
+    standard_action: { name: replenish_replica, params: [] }
+    bounds: { max_per_object_per_hour: 6 }
+    kernel_prechecks:
+      - 补建后的副本数不超过描述中的期望值
+
+  # ---------- 区间内调整 ----------
+  - id: scale.replica
+    title: 在声明区间内增减副本
+    kind: adjust
+    risk_level: low
+    plan_required: false
+    approval: auto
+    reversibility: reversible
+    standard_action: { name: scale_replica, params: [replicas] }
+    bounds: { max_per_object_per_hour: 12 }
+    kernel_prechecks:
+      - 目标副本数在描述声明的区间内
+
+  - id: scale.vertical
+    title: 在声明区间内调整 CPU 和内存
+    kind: adjust
+    risk_level: low
+    plan_required: false
+    approval: auto
+    reversibility: reversible
+    standard_action: { name: scale_vertical, params: [cpu, memory] }
+    bounds: { max_per_object_per_hour: 6 }
+    kernel_prechecks:
+      - 目标资源在描述声明的区间内，且不超过租户配额
+
+  - id: tune.parameter
+    title: 调整提供者声明为安全的运行参数
+    kind: adjust
+    risk_level: mid
+    plan_required: false
+    approval: auto
+    reversibility: reversible
+    standard_action: { name: tune, params: [name, value] }
+    bounds: { max_per_object_per_hour: 4 }
+    kernel_prechecks:
+      - 参数在提供者清单的 tunables 内，取值在其给出的范围内
+      - 参数名不匹配 tunable_forbidden_patterns
+      - 该参数不需要重启，或对象允许重启
+
+  - id: backup.create
+    title: 按策略创建备份
+    kind: adjust
+    risk_level: low
+    plan_required: false
+    approval: auto
+    reversibility: reversible
+    standard_action: { name: backup, params: [type] }
+    bounds: { max_per_object_per_hour: 2 }
+    kernel_prechecks:
+      - 备份目的地是平台的对象存储，使用所属租户的密钥
+
+  # ---------- 改变期望状态 ----------
+  - { id: app.deploy,            title: 发布应用版本,                     kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: app.delete,            title: 下线应用,                         kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: data.create,           title: 创建数据对象,                     kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: data.update,           title: 修改数据对象的描述,               kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: data.release,          title: 释放数据对象（保留数据）,         kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: secret.create,         title: 新建凭证,                         kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: config.update,         title: 修改配置,                         kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: secret.rotate,         title: 轮换凭证,                         kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: schema.compatible,     title: 兼容性表结构变更（加字段、加索引）, kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: route.expose,          title: 新增或修改对外入口,               kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: node.drain,            title: 排空节点,                         kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: package.install_app,   title: 从应用市场安装应用包,           kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: package.upgrade_app,   title: 升级应用包,                       kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: package.uninstall,     title: 卸载包（默认保留数据）,           kind: change, risk_level: mid,  plan_required: true, approval: policy, reversibility: reversible }
+  - { id: package.install_capability, title: 从应用市场安装能力包,        kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: reversible }
+  - { id: package.upgrade_capability, title: 升级能力包,                  kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: conditional }
+  - { id: schema.destructive,    title: 破坏性表结构变更（删字段、删表）,   kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: restore_only }
+  - { id: data.restore,          title: 从备份恢复数据,                   kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: restore_only }
+  - { id: instance.recreate,     title: 删除实例后重建,                   kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: restore_only }
+  - { id: data.tier_upgrade,     title: 引擎升档,                         kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: conditional }
+  - { id: provider.replace,      title: 更换能力提供者,                   kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: conditional }
+  - { id: profile.resize,        title: 规格档位升降,                     kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: conditional }
+  - { id: secret.delete,         title: 删除凭证（值随之销毁）,           kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: irreversible }
+  - { id: data.delete,           title: 删除数据或数据卷,                 kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: irreversible }
+  - { id: network.policy_change, title: 修改网络策略或租户互通,           kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: reversible }
+  - { id: vm.passthrough_change, title: 变更带设备直通的虚拟机,           kind: change, risk_level: high, plan_required: true, approval: human,  reversibility: no_snapshot }
+
+# approval 为 policy 的动作，在没有匹配的 Policy 规则时的审批方式。
+# 对象变更到动作类别的对应。内核生成计划时按此取类别，再由类别带出风险、审批与可回滚性（KN-05）。
+# 未列出的种类按 default 处理；Policy 的 network 类型另按 network.policy_change 处理。
+change_classes:
+  App:        { create: app.deploy,    update: app.deploy,    delete: app.delete }
+  Data:       { create: data.create,   update: data.update,   delete: data.release }
+  Credential: { create: secret.create, update: secret.rotate, delete: secret.delete }
+  Route:      { create: route.expose,  update: route.expose,  delete: config.update }
+  default:    { create: config.update, update: config.update, delete: config.update }
+  overrides:
+    - { kind: Policy, when: { type: network }, class: network.policy_change }
+
+# 只涉及租户级对象（如凭证）的计划没有环境，按 prod 判定审批方式
+envless_plan_env: prod
+
+policy_default:
+  prod: human
+  preview: auto
+  dev: auto
+
+# 不走计划的动作（恢复类和调整类）一律禁止的副作用。
+# 内核在调用前按类别校验参数，提供者发现参数会触发这些副作用时返回 FORBIDDEN_EFFECT。
+auto_forbidden_effects:
+  - 删除数据卷
+  - 从备份导入数据
+  - 修改对象描述
+  - 跨租户操作
+  - 修改网络策略或新开对外端口
+  - 修改或读取凭证
+  - 把数据写到平台对象存储以外的地方
+
+# 不走计划的动作完成后，内核的通用核对项（核对方是内核，不是发起动作的 Agent，也不是提供者）。
+auto_post_checks:
+  - 对象描述的版本没有变化
+  - 数据卷数量没有减少
+  - 副本数和资源在描述声明的区间内
+  - 网络策略和对外端口没有变化
+  - 备份只出现在平台的对象存储中
+
+# tune.parameter 不得调整的参数。名称匹配任一模式的参数不得出现在提供者的 tunables 里。
+tunable_forbidden_patterns:
+  - tls
+  - ssl
+  - verify
+  - auth
+  - password
+  - secret
+  - audit
+  - log
+  - bind
+  - listen
+
+# 动作链累计规则。由内核执行：同一会话或同一对象在时间窗内的动作按权重累计，
+# 达到阈值后，之后的动作不论类别都挂起等待人确认。恢复类和调整类同样计入。
+# 与 bounds 同时生效，先触及哪个就按哪个处理。数值为暂定值。
+cumulative:
+  enforced_by: kernel
+  window_minutes: 60
+  weights: { low: 1, mid: 3, high: 10 }
+  escalate_at: 10
+  on_escalate: queue_for_human
+
+# 无人值守规则：按动作实际生效的审批方式判定，不按类别名判定。
+# 实际生效的审批方式 = 本表的 approval 与 Policy 要求中较严的一个。
+# 只有实际生效为 auto 的动作可以在无人值守时执行，其余一律挂起排队。
+#
+# 说明：恢复类和调整类的默认审批方式都是 auto，所以两者默认都能在无人值守时执行。
+# 架构文档 10.4 原先写的是"只允许恢复类"，这里放宽到包含调整类（自动扩缩容、定时备份
+# 不应因为没人在场而停止），该放宽已由审批人批准，记录在 README 的"安全规则变更记录"里。
+unattended:
+  enforced_by: kernel
+  allow_when_effective_approval: auto
+  allowed_kinds: [recovery, adjust]
+  on_human_required: queue
+  post_review_required_for: [recovery, adjust]

@@ -3,22 +3,23 @@
 
 //! 符衡内核控制器。
 //!
-//! 协调三类对象：Credential（落到密钥库）、Data（经能力提供者创建）、
-//! App（等依赖就绪、注入连接信息，再创建工作负载）。
+//! 协调计划与三类对象：Plan（生成、审批、执行、回滚）、Credential（落到密钥库）、
+//! Data（经能力提供者创建）、App（等依赖就绪、注入连接信息，再创建工作负载）。
 
 mod app;
 mod common;
 mod credential;
 mod data;
 mod deps;
+mod plan;
 mod provider;
 mod status;
 mod workload;
 
 use std::{fmt::Debug, sync::Arc, time::Duration};
 
-use fuheng_api::{App, Credential, Data, KERNEL_MANAGER, keystore::KEYSTORE_LABEL, labels};
-use futures::{Stream, StreamExt, future::join3, stream::select};
+use fuheng_api::{App, Credential, Data, KERNEL_MANAGER, keystore::KEYSTORE_LABEL, labels, plan::Plan};
+use futures::{Stream, StreamExt, future::join4, stream::select};
 use k8s_openapi::api::{
     apps::v1::Deployment,
     core::v1::{Secret, Service},
@@ -86,7 +87,11 @@ async fn main() -> anyhow::Result<()> {
         .shutdown_on_signal()
         .run(credential::reconcile, on_error, ctx.clone())
         .for_each(drain);
-    join3(apps, data, creds).await;
+    let plans = Controller::new(Api::<Plan>::all(client.clone()), watcher::Config::default())
+        .shutdown_on_signal()
+        .run(plan::reconcile, on_error, ctx.clone())
+        .for_each(drain);
+    join4(apps, data, creds, plans).await;
     info!("符衡内核已退出");
     Ok(())
 }

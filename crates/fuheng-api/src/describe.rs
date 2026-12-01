@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use fuheng_api::{
+use crate::{
     API_VERSION, KindInfo, Scope, kinds, labels,
     naming::{PLATFORM_NAMESPACE, project_namespace, tenant_namespace},
 };
@@ -131,6 +131,35 @@ pub fn to_target(doc: &Value) -> Result<Target, DescribeError> {
     Ok(Target { kind, name, namespace, namespace_labels: ns_labels, object })
 }
 
+/// 由集群里的对象还原出契约描述（用于计划的快照与回滚）。只保留用户可写的部分
+pub fn to_description(obj: &Value) -> Value {
+    let md = &obj["metadata"];
+    let l = md["labels"].as_object().cloned().unwrap_or_default();
+    let mut meta = serde_json::Map::new();
+    meta.insert("name".into(), md["name"].clone());
+    match l.get(labels::TENANT) {
+        Some(t) => {
+            meta.insert("tenant".into(), t.clone());
+            for (k, field) in [(labels::PROJECT, "project"), (labels::ENV, "env")] {
+                if let Some(v) = l.get(k) {
+                    meta.insert(field.into(), v.clone());
+                }
+            }
+        }
+        None => {
+            meta.insert("scope".into(), "platform".into());
+        }
+    }
+    let user: serde_json::Map<String, Value> = l.into_iter().filter(|(k, _)| !k.starts_with("fuheng.dev/")).collect();
+    if !user.is_empty() {
+        meta.insert("labels".into(), Value::Object(user));
+    }
+    if let Some(a) = md["annotations"][labels::ALIASES].as_str().filter(|a| !a.is_empty()) {
+        meta.insert("aliases".into(), json!(a.split(',').collect::<Vec<_>>()));
+    }
+    json!({ "apiVersion": API_VERSION, "kind": obj["kind"], "metadata": meta, "spec": obj["spec"] })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +198,23 @@ mod tests {
         let t = to_target(&doc("apiVersion: fuheng.dev/v0\nkind: Agent\nmetadata: { name: ops, scope: platform }\nspec: {}\n")).unwrap();
         assert_eq!(t.namespace, "fuheng-system");
         assert!(t.namespace_labels.is_empty());
+    }
+
+    #[test]
+    fn description_roundtrip() {
+        let d = doc("apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: web, tenant: acme, project: shop, env: dev, labels: { team: a }, aliases: [x, y] }
+spec: { source: { type: image, image: n } }
+");
+        let t = to_target(&d).unwrap();
+        assert_eq!(to_description(&t.object), d);
+        let p = doc("apiVersion: fuheng.dev/v0
+kind: Agent
+metadata: { name: ops, scope: platform }
+spec: {}
+");
+        assert_eq!(to_description(&to_target(&p).unwrap().object), p);
     }
 
     #[test]

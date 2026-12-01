@@ -1,0 +1,128 @@
+// Copyright 2026 成都商盟互动科技有限公司
+// SPDX-License-Identifier: Apache-2.0
+
+//! 动作类别表，来自契约 registry/action-classes.yaml（编译时打包）。
+//! 动作的风险、审批与可回滚性只从这里取（契约 KN-05）。
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+
+const SOURCE: &str = include_str!("../../../contract/registry/action-classes.yaml");
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct ActionClass {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub risk_level: String,
+    pub plan_required: bool,
+    pub approval: String,
+    pub reversibility: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Override {
+    pub kind: String,
+    pub when: BTreeMap<String, String>,
+    pub class: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Cumulative {
+    pub window_minutes: i64,
+    pub weights: BTreeMap<String, i64>,
+    pub escalate_at: i64,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Registry {
+    pub classes: Vec<ActionClass>,
+    pub change_classes: BTreeMap<String, serde_yaml::Value>,
+    pub envless_plan_env: String,
+    pub policy_default: BTreeMap<String, String>,
+    pub cumulative: Cumulative,
+}
+
+/// 审批方式由松到严
+pub fn approval_rank(mode: &str) -> u8 {
+    match mode {
+        "auto" => 0,
+        "policy" => 1,
+        _ => 2,
+    }
+}
+
+pub fn risk_rank(level: &str) -> u8 {
+    match level {
+        "low" => 0,
+        "mid" => 1,
+        _ => 2,
+    }
+}
+
+impl Registry {
+    pub fn load() -> Self {
+        serde_yaml::from_str(SOURCE).expect("契约 action-classes.yaml 无法解析")
+    }
+
+    pub fn class(&self, id: &str) -> Option<&ActionClass> {
+        self.classes.iter().find(|c| c.id == id)
+    }
+
+    /// 对象变更对应的动作类别。spec 用于判断覆盖规则（如 network 类型的 Policy）
+    pub fn class_for(&self, kind: &str, op: &str, spec: &serde_json::Value) -> &ActionClass {
+        let overrides: Vec<Override> =
+            self.change_classes.get("overrides").and_then(|v| serde_yaml::from_value(v.clone()).ok()).unwrap_or_default();
+        let id = overrides
+            .iter()
+            .find(|o| o.kind == kind && op != "delete" && o.when.iter().all(|(k, v)| spec.get(k).and_then(|x| x.as_str()) == Some(v)))
+            .map(|o| o.class.clone())
+            .or_else(|| {
+                let table = self.change_classes.get(kind).or_else(|| self.change_classes.get("default"))?;
+                table.get(op).and_then(|v| v.as_str()).map(String::from)
+            })
+            .unwrap_or_else(|| "config.update".into());
+        self.class(&id).unwrap_or_else(|| self.class("config.update").expect("契约缺少 config.update"))
+    }
+
+    /// 类别为 policy 且没有匹配的 Policy 规则时，按环境取默认审批方式
+    pub fn policy_default(&self, env: &str) -> String {
+        self.policy_default.get(env).cloned().unwrap_or_else(|| "human".into())
+    }
+
+    pub fn weight(&self, risk: &str) -> i64 {
+        self.cumulative.weights.get(risk).copied().unwrap_or(10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn loads_and_maps_changes() {
+        let r = Registry::load();
+        assert_eq!(r.class_for("App", "update", &json!({})).id, "app.deploy");
+        assert_eq!(r.class_for("Data", "delete", &json!({})).id, "data.release");
+        assert_eq!(r.class_for("Credential", "update", &json!({})).id, "secret.rotate");
+        assert_eq!(r.class_for("Job", "create", &json!({})).id, "config.update");
+        assert_eq!(r.class_for("Policy", "update", &json!({ "type": "network" })).id, "network.policy_change");
+        assert_eq!(r.class_for("Policy", "update", &json!({ "type": "approval" })).id, "config.update");
+        assert_eq!(r.policy_default("prod"), "human");
+        assert_eq!(r.policy_default("dev"), "auto");
+        assert_eq!(r.envless_plan_env, "prod");
+        assert!(r.weight("high") >= r.cumulative.escalate_at);
+    }
+
+    #[test]
+    fn every_change_class_requires_a_plan() {
+        let r = Registry::load();
+        for kind in ["App", "Data", "Credential", "Route", "Job"] {
+            for op in ["create", "update", "delete"] {
+                assert!(r.class_for(kind, op, &json!({})).plan_required, "{kind} {op}");
+            }
+        }
+    }
+}

@@ -90,6 +90,9 @@ spec:
           env:
             - name: RUST_LOG
               value: info
+            # 数据库镜像；私有化或离线部署时改为内部镜像仓库的地址
+            - name: PG_IMAGE
+              value: docker.io/library/postgres:17-alpine
           resources:
             requests:
               cpu: 10m

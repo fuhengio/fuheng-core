@@ -55,8 +55,16 @@ fn instance_id(data: &Data) -> String {
 }
 
 fn context(key: String, o: &Owner) -> Option<pb::OperationContext> {
+    // 由计划写入的对象，幂等键形如 <计划编号>/<步骤编号>/<方法名>（契约 K2、K7）
+    let mut parts = key.splitn(3, '/');
+    let (plan_id, step_id) = match (parts.next(), parts.next()) {
+        (Some(p), Some(s)) if p.starts_with("plan-") => (p.to_string(), s.to_string()),
+        _ => (String::new(), String::new()),
+    };
     Some(pb::OperationContext {
         idempotency_key: key,
+        plan_id,
+        step_id,
         tenant: o.tenant.clone(),
         project: o.project.clone().unwrap_or_default(),
         env: o.env.clone().unwrap_or_default(),
@@ -169,7 +177,12 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
     let target = format!("g{}-c{cred_version}", generation.unwrap_or(0));
     let attempt: u32 =
         annotation(&data, ATTEMPT).and_then(|a| a.strip_prefix(&format!("{target}#")).and_then(|n| n.parse().ok())).unwrap_or(0);
-    let key = |method: &str| format!("noplan/{inst}/{target}-a{attempt}/{method}");
+    // 来自计划的写入用计划给定的编号；其余（如凭证轮换触发的重新配置）由内核另行生成
+    let plan_step = data.annotations().get(fuheng_api::plan::PLAN_STEP_ANNOTATION).cloned();
+    let key = |method: &str| match &plan_step {
+        Some(ps) if attempt == 0 && cred_version == 1 => format!("{ps}/{method}"),
+        _ => format!("noplan/{inst}/{target}-a{attempt}/{method}"),
+    };
     let unreachable = |e: tonic::Status| {
         warn!(data = %data.name_any(), error = %e, "调用能力包失败");
         DataStatus {

@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # M1 迭代 1 端到端验收：写一份 App 描述，命令行提交，内核把它跑起来。
+# 迭代 3 起每次提交都生成计划；这里以测试者本人身份批准（--approve），计划的审批另见 e2e-iteration3.sh。
 # 前提：已运行 scripts/build-kernel-image.sh；KUBECONFIG 指向测试集群（会创建并删除 f-acme-*、f-globex-* 命名空间）。
 # 用法：bash scripts/e2e-iteration1.sh
 set -uo pipefail
@@ -27,7 +28,7 @@ KPOD=$(kubectl -n fuheng-system get pod -l app.kubernetes.io/name=fuheng-kernel 
 
 step "2. 提交 App 并等待就绪"
 t0=$(date +%s.%N)
-$FH apply -f $EX/web.yaml --wait --timeout 120
+$FH apply -f $EX/web.yaml --approve --wait --timeout 120
 rc=$?; t1=$(date +%s.%N)
 check "App web 在 120 秒内就绪（用时 $(printf '%.1f' "$(echo "$t1 - $t0" | bc)") 秒）" "[ $rc -eq 0 ]"
 check "命名空间带租户、项目、环境标签" \
@@ -42,13 +43,13 @@ $FH get apps -t acme -p shop -e dev
 $FH status app web -t acme -p shop -e dev
 
 step "3. 修改描述后重新提交（副本数 1 → 2）"
-$FH apply -f $EX/web-scaled.yaml --wait --timeout 120
+$FH apply -f $EX/web-scaled.yaml --approve --wait --timeout 120
 check "滚动到 2 个副本并就绪" "[ \"\$(kubectl -n $NS get app web -o jsonpath='{.status.readyReplicas}/{.status.desiredReplicas}')\" = 2/2 ]"
 check "状态里的 observedGeneration 跟上最新提交" \
   "[ \"\$(kubectl -n $NS get app web -o jsonpath='{.status.observedGeneration}')\" = \"\$(kubectl -n $NS get app web -o jsonpath='{.metadata.generation}')\" ]"
 
 step "4. 多租户：另一个租户里的同名应用"
-$FH apply -f $EX/other-tenant.yaml --wait --timeout 120
+$FH apply -f $EX/other-tenant.yaml --approve --wait --timeout 120
 check "globex 的 web 就绪，且与 acme 的 web 分处不同命名空间" \
   "[ \"\$(kubectl -n f-globex-shop-dev get app web -o jsonpath='{.status.phase}')\" = Running ] && [ \"\$(kubectl -n $NS get app web -o jsonpath='{.status.phase}')\" = Running ]"
 
@@ -60,20 +61,18 @@ check "违反 CEL 规则被拒绝，并给出中文原因" "[ $rc -ne 0 ] && gre
 check "被拒绝的描述没有在集群里留下对象" "! kubectl -n $NS get app typo inverted >/dev/null 2>&1"
 
 step "6. 尚不支持的能力：如实报告，不假装成功"
-$FH apply -f $EX/unsupported.yaml --wait --timeout 30; rc=$?
-check "进入 Unsupported 阶段，命令以失败退出" "[ $rc -ne 0 ] && [ \"\$(kubectl -n $NS get app payment -o jsonpath='{.status.phase}')\" = Unsupported ]"
-check "说明里列出缺少的全部能力" \
-  "kubectl -n $NS get app payment -o jsonpath='{.status.message}' | grep -q 'source.type=repo' && kubectl -n $NS get app payment -o jsonpath='{.status.message}' | grep -q scaleToZero && kubectl -n $NS get app payment -o jsonpath='{.status.message}' | grep -q init"
-check "没有为它创建工作负载" "! kubectl -n $NS get deploy payment >/dev/null 2>&1"
+out=$($FH apply -f $EX/unsupported.yaml --approve --wait --timeout 30 2>&1); rc=$?; echo "$out" | sed 's/^/    /'
+check "生成计划时就被拒绝，命令以失败退出" "[ $rc -ne 0 ] && grep -q '内核未生成计划' <<<\"\$out\""
+check "说明里列出缺少的全部能力" "grep -q 'source.type=repo' <<<\"\$out\" && grep -q scaleToZero <<<\"\$out\" && grep -q init <<<\"\$out\""
+check "没有创建对象和工作负载" "! kubectl -n $NS get app payment >/dev/null 2>&1 && ! kubectl -n $NS get deploy payment >/dev/null 2>&1"
 
-step "7. 部署失败：给出原因"
-$FH apply -f $EX/bad-image.yaml --wait --timeout 60; rc=$?
-check "镜像名不合法时进入 Failed 阶段并说明原因" \
-  "[ $rc -ne 0 ] && [ \"\$(kubectl -n $NS get app broken -o jsonpath='{.status.phase}')\" = Failed ] && kubectl -n $NS get app broken -o jsonpath='{.status.message}' | grep -q '镜像'"
+step "7. 部署失败：给出原因并自动回滚"
+out=$($FH apply -f $EX/bad-image.yaml --approve --wait --timeout 120 2>&1); rc=$?; echo "$out" | sed 's/^/    /'
+check "镜像名不合法：计划失败并说明原因" "[ $rc -ne 0 ] && grep -q '镜像名称无效' <<<\"\$out\""
+check "自动回滚：新建的 App 被撤回" "grep -q '已回滚到执行前的状态' <<<\"\$out\" && ! kubectl -n $NS get app broken >/dev/null 2>&1"
 
 step "8. 删除 App：工作负载级联清理"
-$FH delete -f $EX/bad-image.yaml -f $EX/unsupported.yaml >/dev/null
-$FH delete app web -t acme -p shop -e dev
+$FH delete app web -t acme -p shop -e dev --approve --wait --timeout 120
 for i in $(seq 1 60); do kubectl -n $NS get deploy web >/dev/null 2>&1 || break; sleep 1; done
 check "Deployment 与 Service 随 App 删除" "! kubectl -n $NS get deploy web >/dev/null 2>&1 && ! kubectl -n $NS get svc web >/dev/null 2>&1"
 check "内核没有因删除报错（无 NotFound 告警）" "! kubectl -n fuheng-system logs $KPOD | grep -q -E 'WARN|ERROR'"

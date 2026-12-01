@@ -1,0 +1,36 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 一次提交四个应用：单个计划的累计分值 4 × 3 = 12，达到阈值 10，即使在开发环境也升级为需人确认（KN-08）
+---
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: batch-1, tenant: acme, project: shop, env: dev }
+spec:
+  source: { type: image, image: "docker.io/library/nginx:1.27-alpine" }
+  resources: { cpu: 10m, memory: 16Mi }
+  gracefulShutdown: 1s
+---
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: batch-2, tenant: acme, project: shop, env: dev }
+spec:
+  source: { type: image, image: "docker.io/library/nginx:1.27-alpine" }
+  resources: { cpu: 10m, memory: 16Mi }
+  gracefulShutdown: 1s
+---
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: batch-3, tenant: acme, project: shop, env: dev }
+spec:
+  source: { type: image, image: "docker.io/library/nginx:1.27-alpine" }
+  resources: { cpu: 10m, memory: 16Mi }
+  gracefulShutdown: 1s
+---
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: batch-4, tenant: acme, project: shop, env: dev }
+spec:
+  source: { type: image, image: "docker.io/library/nginx:1.27-alpine" }
+  resources: { cpu: 10m, memory: 16Mi }
+  gracefulShutdown: 1s

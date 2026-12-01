@@ -22,6 +22,11 @@ kinds:
   Credential: { plural: credentials, singular: credential, shortNames: [fc], scope: tenant,
                 note: "原名 Secret，为避免与 K8s 自带的 Secret 混淆而改名（契约 v0.2）" }
 
+# 平台自己的对象：不由用户描述，由命令行或 AI 助手经内核生成
+system_kinds:
+  Plan: { plural: plans, singular: plan, shortNames: [fpl], scope: tenant,
+          note: "变更计划。spec 是变更请求，status 是内核生成的计划与执行进度，见 schemas/planrequest.schema.yaml" }
+
 # 契约描述的 metadata 到 K8s 资源的映射
 mapping:
   # 命名空间：f-<租户>-<项目>-<环境>。
