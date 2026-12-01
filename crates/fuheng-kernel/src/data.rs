@@ -1,0 +1,401 @@
+// Copyright 2026 成都商盟互动科技有限公司
+// SPDX-License-Identifier: Apache-2.0
+
+//! Data：经能力提供者的生命周期接口创建和维护。
+//!
+//! 每个"目标"（描述的版本 + 凭证版本）依次调用 Install、Start；完成后记入注解，此后定期 Health。
+//! 幂等键由内核生成且全局唯一（契约 K7）：noplan/<实例编号>/<目标>/<方法名>。
+//! 删除时调用 Uninstall 且保留数据（keep_data=true），删除数据属于要人确认的动作，留给计划流程。
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use fuheng_api::{
+    Credential, Data, DataStatus, KERNEL_MANAGER, Phase,
+    data::{Endpoint, OperationRef},
+    keystore::{KEYSTORE_LABEL, credential_secret, data_secret, secret_ref},
+    labels,
+};
+use fuheng_proto::v0::{self as pb, health_response::Status as HStatus, operation::State};
+use k8s_openapi::api::core::v1::Secret;
+use kube::{
+    Resource, ResourceExt,
+    api::{Api, ObjectMeta, Patch, PatchParams},
+    runtime::controller::Action,
+};
+use serde_json::json;
+use tracing::warn;
+
+use crate::common::{Ctx, Error, Owner, is_not_found, owner_of, random_secret, short_hash, write_status};
+
+pub const FINALIZER: &str = "fuheng.dev/provider-cleanup";
+const APPLIED: &str = "fuheng.dev/applied";
+const ATTEMPT: &str = "fuheng.dev/attempt";
+/// 记录失败且不再自动重试的那一次（目标加尝试序号），避免反复提交同一个失败的操作
+const FAILED: &str = "fuheng.dev/failed";
+const MAX_ATTEMPTS: u32 = 3;
+
+/// 迭代 2 的内核与参考能力包还做不到的写法
+pub fn check_supported(data: &Data) -> Result<(), String> {
+    let s = &data.spec;
+    let mut missing = Vec::new();
+    if s.backup.is_some() {
+        missing.push("备份（backup）");
+    }
+    if !s.init.is_empty() {
+        missing.push("初始化脚本（init）");
+    }
+    if s.replicas.is_some_and(|r| r.min > 1) {
+        missing.push("多副本（replicas.min 大于 1，托管级只提供单副本）");
+    }
+    if missing.is_empty() { Ok(()) } else { Err(format!("当前版本尚不支持：{}", missing.join("、"))) }
+}
+
+fn instance_id(data: &Data) -> String {
+    data.status.as_ref().and_then(|s| s.instance_id.clone()).unwrap_or_else(|| format!("d-{}", data.uid().unwrap_or_default()))
+}
+
+fn context(key: String, o: &Owner) -> Option<pb::OperationContext> {
+    Some(pb::OperationContext {
+        idempotency_key: key,
+        tenant: o.tenant.clone(),
+        project: o.project.clone().unwrap_or_default(),
+        env: o.env.clone().unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
+fn annotation(data: &Data, k: &str) -> Option<String> {
+    data.annotations().get(k).cloned()
+}
+
+async fn set_annotations(ctx: &Ctx, data: &Data, values: serde_json::Value) -> Result<(), Error> {
+    let api: Api<Data> = Api::namespaced(ctx.client.clone(), &data.namespace().unwrap_or_default());
+    api.patch(&data.name_any(), &PatchParams::default(), &Patch::Merge(json!({ "metadata": { "annotations": values } }))).await?;
+    Ok(())
+}
+
+/// 访问账号在密钥库里的位置与版本。凭证还没就绪时返回 Err(等待原因)
+async fn access_account(ctx: &Ctx, data: &Data, o: &Owner, inst: &str) -> Result<Result<(String, i64), String>, Error> {
+    if let Some(c) = &data.spec.credential {
+        let (ns, secret) = credential_secret(&o.tenant, &c.credential);
+        let cred = Api::<Credential>::namespaced(ctx.client.clone(), &ns).get_opt(&c.credential).await?;
+        let Some(cred) = cred else {
+            return Ok(Err(format!("等待凭证 {} 创建", c.credential)));
+        };
+        let st = cred.status.clone().unwrap_or_default();
+        if st.phase != Phase::Running {
+            return Ok(Err(format!("等待凭证 {} 就绪：{}", c.credential, st.message.unwrap_or_else(|| st.phase.to_string()))));
+        }
+        return Ok(Ok((secret_ref(&ns, &secret), st.version.unwrap_or(1))));
+    }
+    // 没指定凭证：生成一个只属于本对象的账号，随对象删除
+    let ns = data.namespace().unwrap_or_default();
+    let name = data_secret(&data.name_any());
+    let secrets: Api<Secret> = Api::namespaced(ctx.client.clone(), &ns);
+    if secrets.get_opt(&name).await?.is_none() {
+        let s = Secret {
+            metadata: ObjectMeta {
+                name: Some(name.clone()),
+                namespace: Some(ns.clone()),
+                labels: Some(BTreeMap::from([
+                    (KEYSTORE_LABEL.into(), "true".into()),
+                    (labels::MANAGED_BY.into(), KERNEL_MANAGER.into()),
+                    (labels::TENANT.into(), o.tenant.clone()),
+                ])),
+                owner_references: data.controller_owner_ref(&()).map(|r| vec![r]),
+                ..Default::default()
+            },
+            string_data: Some(BTreeMap::from([
+                ("username".into(), format!("u_{}", short_hash(inst, 12))),
+                ("password".into(), random_secret(32)),
+            ])),
+            type_: Some("Opaque".into()),
+            ..Default::default()
+        };
+        secrets.patch(&name, &PatchParams::apply(KERNEL_MANAGER).force(), &Patch::Apply(&s)).await?;
+    }
+    Ok(Ok((secret_ref(&ns, &name), 1)))
+}
+
+pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> {
+    let cur = data.status.clone().unwrap_or_default();
+    let inst = instance_id(&data);
+    let generation = data.metadata.generation;
+    let base = DataStatus {
+        instance_id: Some(inst.clone()),
+        observed_generation: generation,
+        provider: cur.provider.clone(),
+        ..Default::default()
+    };
+    let write = |st: DataStatus| {
+        let data = data.clone();
+        let ctx = ctx.clone();
+        async move { write_status(&ctx.client, data.as_ref(), data.status.as_ref(), &st).await }
+    };
+
+    if data.metadata.deletion_timestamp.is_some() {
+        return delete(&data, &ctx, &cur, &inst).await;
+    }
+    if !data.finalizers().iter().any(|f| f == FINALIZER) {
+        let mut fins = data.finalizers().to_vec();
+        fins.push(FINALIZER.into());
+        let api: Api<Data> = Api::namespaced(ctx.client.clone(), &data.namespace().unwrap_or_default());
+        api.patch(&data.name_any(), &PatchParams::default(), &Patch::Merge(json!({ "metadata": { "finalizers": fins } }))).await?;
+        return Ok(Action::requeue(Duration::from_millis(200)));
+    }
+    let Some(owner) = owner_of(data.as_ref()) else {
+        write(DataStatus { phase: Phase::Failed, message: Some("缺少租户标签，请用 fuheng apply 提交".into()), ..base }).await?;
+        return Ok(Action::await_change());
+    };
+    if let Err(msg) = check_supported(&data) {
+        write(DataStatus { phase: Phase::Unsupported, message: Some(msg), ..base }).await?;
+        return Ok(Action::await_change());
+    }
+    let capability = format!("data.{}", data.spec.model);
+    let Some(mut provider) = ctx.providers.find(&capability, &data.spec.protocol).await? else {
+        let msg = format!("没有提供 {capability}（协议 {}）的能力包，请先安装", data.spec.protocol);
+        write(DataStatus { phase: Phase::Unsupported, message: Some(msg), ..base }).await?;
+        return Ok(Action::requeue(Duration::from_secs(60)));
+    };
+    let base = DataStatus { provider: Some(provider.key.clone()), ..base };
+
+    let (access_ref, cred_version) = match access_account(&ctx, &data, &owner, &inst).await? {
+        Ok(v) => v,
+        Err(wait) => {
+            write(DataStatus { phase: Phase::Progressing, message: Some(wait), ..base }).await?;
+            return Ok(Action::requeue(Duration::from_secs(3)));
+        }
+    };
+    let target = format!("g{}-c{cred_version}", generation.unwrap_or(0));
+    let attempt: u32 =
+        annotation(&data, ATTEMPT).and_then(|a| a.strip_prefix(&format!("{target}#")).and_then(|n| n.parse().ok())).unwrap_or(0);
+    let key = |method: &str| format!("noplan/{inst}/{target}-a{attempt}/{method}");
+    let unreachable = |e: tonic::Status| {
+        warn!(data = %data.name_any(), error = %e, "调用能力包失败");
+        DataStatus {
+            phase: Phase::Progressing,
+            message: Some(format!("能力包 {} 暂不可达，稍后重试：{}", provider.key, e.message())),
+            ..base.clone()
+        }
+    };
+
+    // 1. 有进行中的操作：查结果
+    if let Some(op_ref) = &cur.operation {
+        let op = match provider.client.get_operation(pb::GetOperationRequest { operation_id: op_ref.id.clone() }).await {
+            Ok(r) => r.into_inner(),
+            Err(e) if e.code() == tonic::Code::NotFound => {
+                // 提供者丢了这次操作：重新发起，幂等键不变
+                write(DataStatus {
+                    phase: Phase::Progressing,
+                    message: Some("能力包没有这次操作的记录，重新发起".into()),
+                    operation: None,
+                    ..base
+                })
+                .await?;
+                return Ok(Action::requeue(Duration::from_secs(1)));
+            }
+            Err(e) => {
+                write(DataStatus { operation: cur.operation.clone(), ..unreachable(e) }).await?;
+                return Ok(Action::requeue(Duration::from_secs(10)));
+            }
+        };
+        if !fuheng_proto::is_done(&op) {
+            let msg = format!(
+                "{} 进行中（{}%）{}",
+                op_ref.method,
+                op.progress_percent,
+                op.completed_substeps.last().map(|s| format!("，已完成 {s}")).unwrap_or_default()
+            );
+            write(DataStatus { phase: Phase::Progressing, message: Some(msg), operation: cur.operation.clone(), ..base }).await?;
+            return Ok(Action::requeue(Duration::from_secs(2)));
+        }
+        if State::try_from(op.state) != Ok(State::Succeeded) {
+            let retryable = op.error.as_ref().is_some_and(|e| e.retryable) && attempt + 1 < MAX_ATTEMPTS;
+            let msg = format!("{} 失败：{}{}", op_ref.method, fuheng_proto::error_text(&op), if retryable { "；稍后自动重试" } else { "" });
+            if retryable {
+                set_annotations(&ctx, &data, json!({ ATTEMPT: format!("{target}#{}", attempt + 1) })).await?;
+            } else {
+                set_annotations(&ctx, &data, json!({ FAILED: format!("{target}-a{attempt}") })).await?;
+            }
+            write(DataStatus { phase: Phase::Failed, message: Some(msg), operation: None, ..base }).await?;
+            // 不重试时也定期回看：凭证轮换等外部变化会产生新的目标
+            return Ok(Action::requeue(Duration::from_secs(if retryable { 10 } else { 60 })));
+        }
+        if op_ref.method == "Install" {
+            let r = pb::InstanceRequest {
+                context: context(key("Start"), &owner),
+                instance: Some(pb::InstanceRef { instance_id: inst.clone() }),
+            };
+            return match provider.client.start(r).await {
+                Ok(op) => {
+                    let op = op.into_inner();
+                    let st = DataStatus {
+                        phase: Phase::Progressing,
+                        message: Some("Start 进行中".into()),
+                        operation: Some(OperationRef { id: op.id, method: "Start".into() }),
+                        ..base
+                    };
+                    write(st).await?;
+                    Ok(Action::requeue(Duration::from_secs(1)))
+                }
+                Err(e) => {
+                    write(DataStatus { operation: cur.operation.clone(), ..unreachable(e) }).await?;
+                    Ok(Action::requeue(Duration::from_secs(10)))
+                }
+            };
+        }
+        // Start 成功：可用
+        let out = &op.outputs;
+        let endpoint = Endpoint {
+            host: out.get("host").cloned().unwrap_or_default(),
+            port: out.get("port").and_then(|p| p.parse().ok()).unwrap_or_default(),
+            database: out.get("database").cloned().unwrap_or_default(),
+        };
+        set_annotations(&ctx, &data, json!({ APPLIED: target, ATTEMPT: null, FAILED: null })).await?;
+        write(DataStatus { phase: Phase::Running, endpoint: Some(endpoint), ..base }).await?;
+        return Ok(Action::requeue(Duration::from_secs(60)));
+    }
+
+    // 2. 当前目标已完成：定期检查健康
+    if annotation(&data, APPLIED).as_deref() == Some(target.as_str()) && cur.endpoint.is_some() {
+        let health = provider.client.health(pb::HealthRequest { instance: Some(pb::InstanceRef { instance_id: inst.clone() }) }).await;
+        let st = match health.map(|h| h.into_inner()) {
+            Ok(h) => match HStatus::try_from(h.status) {
+                Ok(HStatus::Healthy) => DataStatus { phase: Phase::Running, endpoint: cur.endpoint.clone(), ..base },
+                // 健康状态不明（如检查超时）不当作故障，保持现状
+                Ok(HStatus::Unknown) | Ok(HStatus::Unspecified) | Err(_) => cur.clone(),
+                Ok(_) => DataStatus {
+                    phase: Phase::Failed,
+                    message: Some(format!("健康检查未通过：{}", h.detail)),
+                    endpoint: cur.endpoint.clone(),
+                    ..base
+                },
+            },
+            Err(_) => cur.clone(),
+        };
+        write(st).await?;
+        return Ok(Action::requeue(Duration::from_secs(60)));
+    }
+
+    // 3. 当前目标尚未完成：发起 Install（对已存在的实例，Install 只补齐差异并更新口令）
+    if annotation(&data, FAILED).as_deref() == Some(format!("{target}-a{attempt}").as_str()) {
+        return Ok(Action::requeue(Duration::from_secs(60)));
+    }
+    let spec_json = serde_json::to_value(&data.spec).unwrap_or_default();
+    let res = data.spec.resources.clone().unwrap_or_default();
+    let req = pb::InstallRequest {
+        context: context(key("Install"), &owner),
+        instance_id: inst.clone(),
+        engine_version: data.spec.engine.as_ref().map(|e| e.version.clone()).unwrap_or_default(),
+        spec: Some(fuheng_proto::json_to_struct(&spec_json)),
+        resources: Some(pb::Resources {
+            cpu: res.cpu.unwrap_or_default(),
+            memory: res.memory.unwrap_or_default(),
+            storage: spec_json.pointer("/targets/size").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            replicas: 1,
+        }),
+        secrets: vec![pb::SecretMount { name: "access".into(), r#ref: access_ref }],
+    };
+    match provider.client.install(req).await {
+        Ok(op) => {
+            let op = op.into_inner();
+            let st = DataStatus {
+                phase: Phase::Progressing,
+                message: Some(format!("正在由能力包 {} 创建", provider.key)),
+                operation: Some(OperationRef { id: op.id, method: "Install".into() }),
+                endpoint: cur.endpoint.clone(),
+                ..base
+            };
+            write(st).await?;
+            Ok(Action::requeue(Duration::from_secs(1)))
+        }
+        Err(e) => {
+            write(unreachable(e)).await?;
+            Ok(Action::requeue(Duration::from_secs(10)))
+        }
+    }
+}
+
+async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<Action, Error> {
+    if !data.finalizers().iter().any(|f| f == FINALIZER) {
+        return Ok(Action::await_change());
+    }
+    let release = || async {
+        let api: Api<Data> = Api::namespaced(ctx.client.clone(), &data.namespace().unwrap_or_default());
+        let fins: Vec<String> = data.finalizers().iter().filter(|f| *f != FINALIZER).cloned().collect();
+        match api.patch(&data.name_any(), &PatchParams::default(), &Patch::Merge(json!({ "metadata": { "finalizers": fins } }))).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_not_found(&e) => Ok(()),
+            Err(e) => Err(Error::from(e)),
+        }
+    };
+    let owner = owner_of(data);
+    let provider = ctx.providers.find(&format!("data.{}", data.spec.model), &data.spec.protocol).await?;
+    // 从没交给过提供者，或提供者已被移除：直接放行
+    let (Some(mut provider), Some(owner), Some(_)) = (provider, owner, cur.provider.as_ref()) else {
+        release().await?;
+        return Ok(Action::await_change());
+    };
+    let deleting = |msg: String, op: Option<OperationRef>| DataStatus {
+        phase: Phase::Deleting,
+        message: Some(msg),
+        operation: op,
+        instance_id: Some(inst.to_string()),
+        provider: cur.provider.clone(),
+        observed_generation: data.metadata.generation,
+        ..Default::default()
+    };
+    if let Some(op_ref) = cur.operation.as_ref().filter(|o| o.method == "Uninstall") {
+        let op = match provider.client.get_operation(pb::GetOperationRequest { operation_id: op_ref.id.clone() }).await {
+            Ok(r) => r.into_inner(),
+            Err(e) if e.code() == tonic::Code::NotFound => {
+                write_status(&ctx.client, data, data.status.as_ref(), &deleting("重新发起 Uninstall".into(), None)).await?;
+                return Ok(Action::requeue(Duration::from_secs(1)));
+            }
+            Err(_) => return Ok(Action::requeue(Duration::from_secs(10))),
+        };
+        if !fuheng_proto::is_done(&op) {
+            return Ok(Action::requeue(Duration::from_secs(2)));
+        }
+        if State::try_from(op.state) == Ok(State::Succeeded) {
+            release().await?;
+            return Ok(Action::await_change());
+        }
+        let msg = format!("Uninstall 失败：{}；排除后可再次删除", fuheng_proto::error_text(&op));
+        write_status(&ctx.client, data, data.status.as_ref(), &deleting(msg, None)).await?;
+        return Ok(Action::requeue(Duration::from_secs(30)));
+    }
+    let req = pb::UninstallRequest {
+        context: context(format!("noplan/{inst}/delete/Uninstall"), &owner),
+        instance: Some(pb::InstanceRef { instance_id: inst.to_string() }),
+        keep_data: true,
+    };
+    match provider.client.uninstall(req).await {
+        Ok(op) => {
+            let op = op.into_inner();
+            let st = deleting("正在释放实例（保留数据）".into(), Some(OperationRef { id: op.id, method: "Uninstall".into() }));
+            write_status(&ctx.client, data, data.status.as_ref(), &st).await?;
+            Ok(Action::requeue(Duration::from_secs(1)))
+        }
+        Err(_) => Ok(Action::requeue(Duration::from_secs(10))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(y: &str) -> Data {
+        Data::new("orders", serde_yaml::from_str(y).unwrap())
+    }
+
+    #[test]
+    fn unsupported_features_listed() {
+        let d = data(
+            "model: relational\nprotocol: postgres\ndata_class: internal\nbackup: { schedule: '0 3 * * *' }\nreplicas: { min: 2, max: 3 }\n",
+        );
+        let msg = check_supported(&d).unwrap_err();
+        assert!(msg.contains("backup") && msg.contains("replicas.min"), "{msg}");
+        assert!(check_supported(&data("model: relational\nprotocol: postgres\ndata_class: internal\n")).is_ok());
+    }
+}

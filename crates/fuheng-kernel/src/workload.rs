@@ -27,6 +27,8 @@ use k8s_openapi::{
 };
 use kube::{Resource, ResourceExt};
 
+use crate::deps::Injection;
+
 /// 描述合法但当前内核还做不到的情况。会写进 status.message，原样给用户看
 #[derive(Debug, PartialEq)]
 pub struct Unsupported(pub String);
@@ -39,9 +41,11 @@ pub struct Desired {
 }
 
 const STARTUP_PERIOD: i32 = 5;
+/// 注入值的摘要，值变化时 Pod 模板随之变化，触发滚动更新
+pub const ENV_HASH: &str = "fuheng.dev/env-hash";
 const DEFAULT_PROGRESS_DEADLINE: i32 = 600;
 
-/// 迭代 1 支持的子集：镜像来源、端口、健康检查、副本数、资源、直接给值的环境变量、优雅退出
+/// 支持的子集：镜像来源、端口、健康检查、副本数、资源、环境变量、凭证引用、对 Data 和 App 的依赖、优雅退出
 pub fn check_supported(app: &App) -> Result<(), Unsupported> {
     let s = &app.spec;
     let mut missing = Vec::new();
@@ -52,12 +56,6 @@ pub fn check_supported(app: &App) -> Result<(), Unsupported> {
     }
     if s.source.pull_secret.is_some() {
         missing.push("私有镜像凭证（source.pullSecret）");
-    }
-    if s.env.iter().any(|e| e.credential_ref.is_some()) {
-        missing.push("环境变量引用凭证（env[].credentialRef）");
-    }
-    if !s.depends_on.is_empty() {
-        missing.push("启动依赖（dependsOn）");
     }
     if !s.init.is_empty() {
         missing.push("初始化任务（init）");
@@ -129,7 +127,7 @@ fn resources(app: &App) -> Option<ResourceRequirements> {
     })
 }
 
-pub fn build(app: &App) -> Result<Desired, Unsupported> {
+pub fn build(app: &App, inj: &Injection) -> Result<Desired, Unsupported> {
     check_supported(app)?;
     let s = &app.spec;
     let name = app.name_any();
@@ -147,11 +145,13 @@ pub fn build(app: &App) -> Result<Desired, Unsupported> {
         None => None,
     };
 
-    let mut env: Vec<EnvVar> = s
-        .env
-        .iter()
-        .filter_map(|e| e.value.as_ref().map(|v| EnvVar { name: e.name.clone(), value: Some(v.clone()), ..Default::default() }))
-        .collect();
+    // 注入的变量在前，应用自己的 env 可以用 $(变量名) 引用它们
+    let mut env: Vec<EnvVar> = inj.env.clone();
+    env.extend(
+        s.env
+            .iter()
+            .filter_map(|e| e.value.as_ref().map(|v| EnvVar { name: e.name.clone(), value: Some(v.clone()), ..Default::default() })),
+    );
     if let Some(first) = s.ports.first()
         && !s.env.iter().any(|e| e.name == "PORT")
     {
@@ -216,7 +216,11 @@ pub fn build(app: &App) -> Result<Desired, Unsupported> {
             progress_deadline_seconds: Some(progress_deadline),
             selector: LabelSelector { match_labels: Some(selector(app)), ..Default::default() },
             template: PodTemplateSpec {
-                metadata: Some(ObjectMeta { labels: Some(lbl.clone()), ..Default::default() }),
+                metadata: Some(ObjectMeta {
+                    labels: Some(lbl.clone()),
+                    annotations: (!inj.hash.is_empty()).then(|| BTreeMap::from([(ENV_HASH.to_string(), inj.hash.clone())])),
+                    ..Default::default()
+                }),
                 spec: Some(PodSpec {
                     containers: vec![container],
                     automount_service_account_token: Some(false),
@@ -285,7 +289,7 @@ resources: { cpu: 100m, memory: 64Mi }
 env: [ { name: GREETING, value: hello } ]
 gracefulShutdown: 20s
 "#);
-        let d = build(&a).unwrap();
+        let d = build(&a, &Injection::default()).unwrap();
         assert_eq!(d.replicas, 2);
         let spec = &d.deployment.spec;
         assert_eq!(spec.selector.match_labels.as_ref().unwrap().len(), 1, "选择器只能用不可变的归属标签");
@@ -312,14 +316,14 @@ gracefulShutdown: 20s
 
     #[test]
     fn no_ports_no_service_no_probe() {
-        let d = build(&app("source: { type: image, image: busybox }\n")).unwrap();
+        let d = build_plain(&app("source: { type: image, image: busybox }\n")).unwrap();
         assert!(d.service.is_none());
         assert!(d.deployment.spec.template.spec.unwrap().containers[0].readiness_probe.is_none());
     }
 
     #[test]
     fn tcp_health_uses_socket() {
-        let d = build(&app(
+        let d = build_plain(&app(
             "source: { type: image, image: redis }\nports: [ { name: redis, port: 6379, protocol: tcp } ]\nhealth: { tcp: true }\n",
         ))
         .unwrap();
@@ -332,11 +336,33 @@ gracefulShutdown: 20s
     fn unsupported_features_are_reported_together() {
         let a = app(r#"
 source: { type: repo, repo: "git://x/y.git" }
-env: [ { name: P, credentialRef: { credential: db } } ]
-dependsOn: [ { kind: Data, name: db } ]
+scaleToZero: true
+init: [ { name: migrate, command: [x] } ]
 "#);
-        let Unsupported(msg) = build(&a).err().unwrap();
-        assert!(msg.contains("source.type=repo") && msg.contains("credentialRef") && msg.contains("dependsOn"), "{msg}");
+        let Unsupported(msg) = build(&a, &Injection::default()).err().unwrap();
+        assert!(msg.contains("source.type=repo") && msg.contains("scaleToZero") && msg.contains("init"), "{msg}");
+    }
+
+    fn build_plain(a: &App) -> Result<Desired, Unsupported> {
+        build(a, &Injection::default())
+    }
+
+    #[test]
+    fn injected_env_comes_first_and_hash_rolls_pods() {
+        let a = app("source: { type: image, image: x }
+env: [ { name: JDBC, value: \"jdbc:postgresql://$(FUHENG_DB_HOST)\" } ]
+");
+        let inj = Injection {
+            env: vec![EnvVar { name: "FUHENG_DB_HOST".into(), value: Some("h".into()), ..Default::default() }],
+            values: Default::default(),
+            hash: "abc".into(),
+        };
+        let d = build(&a, &inj).unwrap();
+        let tpl = d.deployment.spec.template;
+        let env = tpl.spec.unwrap().containers[0].env.clone().unwrap();
+        assert_eq!(env[0].name, "FUHENG_DB_HOST");
+        assert_eq!(env[1].name, "JDBC");
+        assert_eq!(tpl.metadata.unwrap().annotations.unwrap()[ENV_HASH], "abc");
     }
 
     #[test]

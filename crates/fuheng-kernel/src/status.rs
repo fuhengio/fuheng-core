@@ -3,7 +3,7 @@
 
 //! 由 Deployment 和 Pod 的实际状态推出 App 的阶段。纯函数，不访问集群。
 
-use fuheng_api::AppPhase;
+use fuheng_api::Phase;
 use k8s_openapi::api::{apps::v1::Deployment, core::v1::Pod};
 
 /// 这些等待原因说明不会自行恢复，直接判为失败，并把原因告诉用户
@@ -17,7 +17,7 @@ const FATAL_WAITING: &[(&str, &str)] = &[
 ];
 
 pub struct Observed {
-    pub phase: AppPhase,
+    pub phase: Phase,
     pub message: Option<String>,
     pub ready: i32,
 }
@@ -34,7 +34,7 @@ pub fn observe(desired: i32, deploy: &Deployment, pods: &[Pod]) -> Observed {
     };
 
     if let Some(reason) = fatal_pod_reason(pods) {
-        return Observed { phase: AppPhase::Failed, message: Some(reason), ready };
+        return Observed { phase: Phase::Failed, message: Some(reason), ready };
     }
     let deadline = st.conditions.unwrap_or_default().into_iter().find(|c| {
         c.type_.as_deref() == Some("Progressing")
@@ -43,12 +43,12 @@ pub fn observe(desired: i32, deploy: &Deployment, pods: &[Pod]) -> Observed {
     });
     if let Some(c) = deadline {
         let msg = format!("部署超过进度期限：{}", c.message.unwrap_or_default());
-        return Observed { phase: AppPhase::Failed, message: Some(msg), ready };
+        return Observed { phase: Phase::Failed, message: Some(msg), ready };
     }
     if generation_seen && updated >= desired && ready >= desired && available >= desired && total == desired {
-        return Observed { phase: AppPhase::Running, message: None, ready };
+        return Observed { phase: Phase::Running, message: None, ready };
     }
-    Observed { phase: AppPhase::Progressing, message: Some(format!("就绪 {ready}/{desired}")), ready }
+    Observed { phase: Phase::Progressing, message: Some(format!("就绪 {ready}/{desired}")), ready }
 }
 
 fn fatal_pod_reason(pods: &[Pod]) -> Option<String> {
@@ -105,7 +105,7 @@ mod tests {
         let d =
             deploy(2, json!({ "observedGeneration": 2, "replicas": 2, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2 }));
         let o = observe(2, &d, &[]);
-        assert_eq!(o.phase, AppPhase::Running);
+        assert_eq!(o.phase, Phase::Running);
         assert_eq!(o.message, None);
     }
 
@@ -113,10 +113,10 @@ mod tests {
     fn progressing_while_rolling_or_stale() {
         let d =
             deploy(3, json!({ "observedGeneration": 2, "replicas": 2, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2 }));
-        assert_eq!(observe(2, &d, &[]).phase, AppPhase::Progressing, "控制器尚未看到最新的 spec");
+        assert_eq!(observe(2, &d, &[]).phase, Phase::Progressing, "控制器尚未看到最新的 spec");
         let d =
             deploy(2, json!({ "observedGeneration": 2, "replicas": 3, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2 }));
-        assert_eq!(observe(2, &d, &[]).phase, AppPhase::Progressing, "旧副本还没退出");
+        assert_eq!(observe(2, &d, &[]).phase, Phase::Progressing, "旧副本还没退出");
         let d = deploy(1, json!({ "observedGeneration": 1, "replicas": 2, "updatedReplicas": 2, "readyReplicas": 1 }));
         assert_eq!(observe(2, &d, &[]).message.as_deref(), Some("就绪 1/2"));
     }
@@ -125,11 +125,11 @@ mod tests {
     fn image_pull_and_crashloop_fail() {
         let d = deploy(1, json!({ "observedGeneration": 1 }));
         let o = observe(1, &d, &[pod("ImagePullBackOff")]);
-        assert_eq!(o.phase, AppPhase::Failed);
+        assert_eq!(o.phase, Phase::Failed);
         assert!(o.message.unwrap().starts_with("镜像拉取失败"));
         let o = observe(1, &d, &[pod("CrashLoopBackOff")]);
         assert!(o.message.unwrap().contains("已重启 4 次"));
-        assert_eq!(observe(1, &d, &[pod("ContainerCreating")]).phase, AppPhase::Progressing);
+        assert_eq!(observe(1, &d, &[pod("ContainerCreating")]).phase, Phase::Progressing);
     }
 
     #[test]
@@ -140,7 +140,7 @@ mod tests {
             { "type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded", "message": "web has timed out" } ] }),
         );
         let o = observe(1, &d, &[]);
-        assert_eq!(o.phase, AppPhase::Failed);
+        assert_eq!(o.phase, Phase::Failed);
         assert!(o.message.unwrap().contains("timed out"));
     }
 }

@@ -15,7 +15,12 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub const DEFAULT_IMAGE: &str = concat!("fuheng/kernel:", env!("CARGO_PKG_VERSION"));
-const MANAGER: &str = "fuheng-install";
+pub const DEFAULT_PG_IMAGE: &str = concat!("fuheng/pg-hosted:", env!("CARGO_PKG_VERSION"));
+
+pub struct Images {
+    pub kernel: String,
+    pub pg: String,
+}
 
 /// 契约 CRD，来自 contract/crds（scripts/sync-contract.sh 同步）
 const CRDS: &[(&str, &str)] = &[
@@ -30,6 +35,9 @@ const CRDS: &[(&str, &str)] = &[
 ];
 const CONTRACT_REF: &str = include_str!("../../../contract/CONTRACT_REF");
 const KERNEL_MANIFEST: &str = include_str!("../../../deploy/kernel.yaml");
+/// 参考能力包：(名称, 清单, 镜像占位符)。每个包用自己的字段管理者写入，
+/// 这样各包往共用的登记表 ConfigMap 里写各自的键时互不覆盖
+const PACKAGES: &[(&str, &str, &str)] = &[("pg-hosted", include_str!("../../../deploy/packages/pg-hosted.yaml"), "PG_HOSTED_IMAGE")];
 
 /// 清单里出现的资源种类：(apiVersion, kind) → (复数, 是否属于命名空间)
 fn resource_of(api_version: &str, kind: &str) -> Result<(ApiResource, bool)> {
@@ -39,6 +47,8 @@ fn resource_of(api_version: &str, kind: &str) -> Result<(ApiResource, bool)> {
         "ClusterRole" => ("clusterroles", false),
         "ClusterRoleBinding" => ("clusterrolebindings", false),
         "Deployment" => ("deployments", true),
+        "Service" => ("services", true),
+        "ConfigMap" => ("configmaps", true),
         "CustomResourceDefinition" => ("customresourcedefinitions", false),
         other => bail!("清单里有不认识的资源种类 {other}"),
     };
@@ -57,7 +67,7 @@ fn docs(text: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-async fn apply(client: &Client, doc: &Value) -> Result<String> {
+async fn apply(client: &Client, doc: &Value, manager: &str) -> Result<String> {
     let api_version = doc["apiVersion"].as_str().unwrap_or_default();
     let kind = doc["kind"].as_str().unwrap_or_default();
     let name = doc["metadata"]["name"].as_str().unwrap_or_default();
@@ -67,7 +77,7 @@ async fn apply(client: &Client, doc: &Value) -> Result<String> {
     } else {
         Api::all_with(client.clone(), &ar)
     };
-    api.patch(name, &PatchParams::apply(MANAGER).force(), &Patch::Apply(doc)).await.with_context(|| format!("安装 {kind} {name} 失败"))?;
+    api.patch(name, &PatchParams::apply(manager).force(), &Patch::Apply(doc)).await.with_context(|| format!("安装 {kind} {name} 失败"))?;
     Ok(format!("{kind} {name}"))
 }
 
@@ -88,13 +98,28 @@ where
     }
 }
 
-pub async fn install(client: &Client, image: &str, crds_only: bool) -> Result<()> {
+async fn wait_deployment(client: &Client, name: &str) -> Result<()> {
+    let deploys: Api<Deployment> = Api::namespaced(client.clone(), "fuheng-system");
+    wait_until(&format!(" {name} 就绪"), Duration::from_secs(120), || async {
+        let d = deploys.get(name).await?;
+        let st = d.status.unwrap_or_default();
+        Ok(d.metadata.generation.is_some()
+            && st.observed_generation == d.metadata.generation
+            && st.updated_replicas.unwrap_or(0) >= 1
+            && st.available_replicas.unwrap_or(0) >= 1
+            && st.replicas.unwrap_or(0) == 1)
+    })
+    .await
+    .with_context(|| format!("{name} 未能就绪，可用 kubectl -n fuheng-system describe pod 查看原因"))
+}
+
+pub async fn install(client: &Client, images: &Images, crds_only: bool, no_packages: bool) -> Result<()> {
     let start = Instant::now();
     println!("安装契约 CRD（契约版本 {}）", CONTRACT_REF.trim().get(..7).unwrap_or("未知"));
     let crd_api: Api<CustomResourceDefinition> = Api::all(client.clone());
     for (plural, text) in CRDS {
         for d in docs(text)? {
-            apply(client, &d).await?;
+            apply(client, &d, "fuheng-install").await?;
         }
         let name = format!("{plural}.fuheng.dev");
         wait_until(&format!(" CRD {name} 生效"), Duration::from_secs(60), || async {
@@ -108,23 +133,21 @@ pub async fn install(client: &Client, image: &str, crds_only: bool) -> Result<()
         return Ok(());
     }
 
-    println!("部署内核（镜像 {image}）");
-    let manifest = KERNEL_MANIFEST.replace("KERNEL_IMAGE", image);
+    println!("部署内核（镜像 {}）", images.kernel);
+    let manifest = KERNEL_MANIFEST.replace("KERNEL_IMAGE", &images.kernel);
     for d in docs(&manifest)? {
-        println!("  {}", apply(client, &d).await?);
+        println!("  {}", apply(client, &d, "fuheng-install").await?);
     }
-    let deploys: Api<Deployment> = Api::namespaced(client.clone(), "fuheng-system");
-    wait_until("内核就绪", Duration::from_secs(120), || async {
-        let d = deploys.get("fuheng-kernel").await?;
-        let st = d.status.unwrap_or_default();
-        Ok(d.metadata.generation.is_some()
-            && st.observed_generation == d.metadata.generation
-            && st.updated_replicas.unwrap_or(0) >= 1
-            && st.available_replicas.unwrap_or(0) >= 1
-            && st.replicas.unwrap_or(0) == 1)
-    })
-    .await
-    .context("内核未能就绪，可用 kubectl -n fuheng-system describe pod 查看原因")?;
+    wait_deployment(client, "fuheng-kernel").await?;
+    if !no_packages {
+        for (name, text, placeholder) in PACKAGES {
+            println!("安装参考能力包 {name}（镜像 {}）", images.pg);
+            for d in docs(&text.replace(placeholder, &images.pg))? {
+                println!("  {}", apply(client, &d, &format!("fuheng-install-{name}")).await?);
+            }
+            wait_deployment(client, name).await?;
+        }
+    }
     println!("安装完成，用时 {:.1} 秒", start.elapsed().as_secs_f32());
     Ok(())
 }
@@ -146,5 +169,16 @@ mod tests {
             resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
         }
         assert!(KERNEL_MANIFEST.contains("image: KERNEL_IMAGE"));
+        for (name, text, placeholder) in PACKAGES {
+            assert!(text.contains(&format!("image: {placeholder}")), "{name} 的清单缺少镜像占位符");
+            let d = docs(text).unwrap();
+            for d in &d {
+                resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
+            }
+            assert!(
+                d.iter().any(|d| d["kind"] == "ConfigMap" && d["metadata"]["name"] == "fuheng-providers"),
+                "{name} 没有登记到提供者登记表"
+            );
+        }
     }
 }

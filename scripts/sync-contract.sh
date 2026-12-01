@@ -15,9 +15,10 @@ fi
 PY=python3; $PY -c "" 2>/dev/null || PY=python
 (cd "$SRC" && $PY tools/gen_crd.py --check)
 
-rm -rf contract/crds contract/registry
-mkdir -p contract/crds contract/registry
+rm -rf contract/crds contract/registry contract/lifecycle
+mkdir -p contract/crds contract/registry contract/lifecycle
 cp "$SRC"/crds/*.yaml contract/crds/
 cp "$SRC"/registry/kinds.yaml contract/registry/
+cp "$SRC"/lifecycle/lifecycle.proto contract/lifecycle/
 git -C "$SRC" rev-parse HEAD > contract/CONTRACT_REF
 echo "已同步契约 $(cut -c1-7 contract/CONTRACT_REF)"

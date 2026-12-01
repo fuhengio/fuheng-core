@@ -96,7 +96,16 @@ pub fn to_target(doc: &Value) -> Result<Target, DescribeError> {
                 l.insert(labels::ENV.into(), env);
                 ns
             }
-            Scope::Tenant => tenant_namespace(&tenant),
+            Scope::Tenant => {
+                // 租户级对象也可以注明项目和环境（如某项目专用的凭证），只作标签，不改变命名空间
+                if let Some(p) = str_field(md, kind.kind, "project")? {
+                    obj_labels.insert(labels::PROJECT.into(), p);
+                }
+                if let Some(e) = str_field(md, kind.kind, "env")? {
+                    obj_labels.insert(labels::ENV.into(), e);
+                }
+                tenant_namespace(&tenant)
+            }
         };
         obj_labels.extend(l.clone());
         (ns, l)

@@ -163,6 +163,24 @@ spec:
                   memory:
                     type: string
                     pattern: ^[0-9]+(Mi|Gi)$
+              credential:
+                type: object
+                required:
+                - credential
+                properties:
+                  credential:
+                    type: string
+                    pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+                    description: 小写字母、数字和连字符，最长 63 个字符
+                  key:
+                    type: string
+                description: '访问该数据所用的账号，引用一个含 username、password 两个键的 Credential。
+
+                  省略时由平台生成一个只属于本对象的账号，只注入给在 dependsOn 里声明了本对象的应用。
+
+                  需要让老系统沿用固定账号、或让多个对象共用一个账号时才指定。
+
+                  '
               profile:
                 enum:
                 - standard
@@ -203,6 +221,43 @@ spec:
               message: R5：指定了引擎版本的对象必须使用独立实例
           status:
             type: object
-            x-kubernetes-preserve-unknown-fields: true
+            properties:
+              phase:
+                enum:
+                - Pending
+                - Progressing
+                - Running
+                - Failed
+                - Unsupported
+                - Deleting
+                type: string
+              message:
+                type: string
+              observedGeneration:
+                type: integer
+                minimum: 0
+              provider:
+                type: string
+                description: 承载该对象的提供者
+              instanceId:
+                type: string
+                description: 内核分配的实例编号，全局唯一（lifecycle/semantics.md K7）
+              endpoint:
+                type: object
+                properties:
+                  host:
+                    type: string
+                  port:
+                    type: integer
+                  database:
+                    type: string
+              operation:
+                description: 进行中的提供者操作
+                type: object
+                properties:
+                  id:
+                    type: string
+                  method:
+                    type: string
         required:
         - spec

@@ -8,12 +8,17 @@
 //! 因为内核从不整体回写 spec。
 
 pub mod app;
+pub mod data;
+pub mod keystore;
 pub mod kinds;
 pub mod naming;
+pub mod status;
 pub mod units;
 
-pub use app::{App, AppPhase, AppSpec, AppStatus};
+pub use app::{App, AppSpec, AppStatus};
+pub use data::{Credential, CredentialSpec, CredentialStatus, Data, DataSpec, DataStatus};
 pub use kinds::{KINDS, KindInfo, Scope};
+pub use status::Phase;
 
 /// API 组
 pub const GROUP: &str = "fuheng.dev";

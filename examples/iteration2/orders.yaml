@@ -1,0 +1,35 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 基本用例：一个 PostgreSQL 数据对象（共用集群），一个声明依赖它的应用。
+# 应用不写任何连接配置，启动后用注入的 FUHENG_ORDERS_DB_URL 建表、写入一行。
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: orders-db, tenant: acme, project: shop, env: dev }
+spec:
+  model: relational
+  protocol: postgres
+  data_class: internal
+---
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: orders-api, tenant: acme, project: shop, env: dev }
+spec:
+  source:
+    type: image
+    image: "docker.io/library/postgres:17-alpine"
+    command:
+      - sh
+      - -c
+      - >-
+        psql "$FUHENG_ORDERS_DB_URL" -v ON_ERROR_STOP=1 -q
+        -c "CREATE TABLE IF NOT EXISTS visits (at timestamptz DEFAULT now())"
+        -c "INSERT INTO visits DEFAULT VALUES"
+        && echo "connected as $FUHENG_ORDERS_DB_USERNAME"
+        && exec sleep infinity
+  dependsOn:
+    - { kind: Data, name: orders-db }
+  env:
+    # 老应用需要自己的格式时，用 $(变量名) 拼接注入的变量
+    - { name: JDBC_URL, value: "jdbc:postgresql://$(FUHENG_ORDERS_DB_HOST):$(FUHENG_ORDERS_DB_PORT)/$(FUHENG_ORDERS_DB_DATABASE)" }
+  gracefulShutdown: 1s

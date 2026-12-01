@@ -1,0 +1,11 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 同一租户共用集群里的第二个库：只对自己的账号开放，orders-db 的账号连不进来
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: audit-db, tenant: acme, project: shop, env: dev }
+spec:
+  model: relational
+  protocol: postgres
+  data_class: confidential

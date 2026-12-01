@@ -39,5 +39,16 @@ mapping:
     env: fuheng.dev/env
   annotations:
     aliases: fuheng.dev/aliases
+  # App 在 dependsOn 里声明 Data 后，内核以环境变量注入连接信息。
+  # {NAME} 为 Data 名称转大写、连字符换成下划线，如 orders-db → FUHENG_ORDERS_DB_HOST。
+  # 注入的变量排在应用自己的 env 之前，所以应用可以用 $(变量名) 拼出自己需要的格式，
+  # 如 jdbc:postgresql://$(FUHENG_ORDERS_DB_HOST):$(FUHENG_ORDERS_DB_PORT)/$(FUHENG_ORDERS_DB_DATABASE)。
+  # 口令只以引用方式注入，不出现在工作负载的定义里。
+  dependency_env:
+    prefix: "FUHENG_{NAME}_"
+    by_protocol:
+      postgres:
+        keys: [HOST, PORT, DATABASE, USERNAME, PASSWORD, URL]
+        url: "postgresql://{USERNAME}:{PASSWORD}@{HOST}:{PORT}/{DATABASE}"
   # 写入 K8s 时一律使用严格字段校验（M0 S3：默认校验会静默删除未声明的字段）
   field_validation: Strict

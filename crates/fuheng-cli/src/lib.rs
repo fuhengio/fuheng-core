@@ -3,15 +3,17 @@
 
 //! 符衡命令行。连接当前 kubeconfig 指向的集群（与 kubectl 相同的查找顺序）。
 
+mod credential;
 mod describe;
 mod install;
+mod show;
 
-use std::{collections::BTreeMap, io::Read, path::PathBuf, process::ExitCode, time::Duration};
+use std::{io::Read, path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use fuheng_api::{
-    AppPhase, AppStatus, CLI_MANAGER, GROUP, KindInfo, VERSION, kinds,
+    CLI_MANAGER, GROUP, KindInfo, VERSION, kinds,
     naming::{project_namespace, tenant_namespace},
 };
 use k8s_openapi::api::core::v1::Namespace;
@@ -37,7 +39,7 @@ enum Cmd {
     Apply {
         #[arg(short = 'f', long = "file", required = true)]
         files: Vec<PathBuf>,
-        /// 提交后等待 App 就绪
+        /// 提交后依次等待各对象就绪
         #[arg(long)]
         wait: bool,
         /// 等待的最长时间（秒）
@@ -75,14 +77,36 @@ enum Cmd {
         #[command(flatten)]
         scope: ScopeArgs,
     },
-    /// 把契约 CRD 和内核安装到当前集群
+    /// 凭证：录入值
+    Credential {
+        #[command(subcommand)]
+        action: CredentialCmd,
+    },
+    /// 把契约 CRD、内核和参考能力包安装到当前集群
     Install {
         /// 内核镜像
         #[arg(long, default_value = install::DEFAULT_IMAGE)]
         image: String,
+        /// PostgreSQL 参考能力包的镜像
+        #[arg(long, default_value = install::DEFAULT_PG_IMAGE)]
+        pg_image: String,
+        /// 不安装参考能力包
+        #[arg(long)]
+        no_packages: bool,
         /// 只安装 CRD，不部署内核（内核在集群外运行时使用）
         #[arg(long)]
         crds_only: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CredentialCmd {
+    /// 录入凭证值：从标准输入逐行读"键=值"，值不会显示，也不会进入命令历史
+    Set {
+        name: String,
+        /// 租户
+        #[arg(short = 't', long)]
+        tenant: String,
     },
 }
 
@@ -247,20 +271,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Some(n) => vec![api.get(&n).await.with_context(|| format!("找不到 {} {n}", kind.kind))?],
                 None => api.list(&ListParams::default()).await.context("列出对象失败")?.items,
             };
-            print_table(kind, &items);
+            show::print_table(kind, &items);
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Status { kind, name, files, scope, wait, timeout } => {
             let client = client().await?;
             let refs = resolve_refs(kind, name, &files, &scope)?;
             if wait {
-                let targets: Vec<(&'static KindInfo, String, String)> = refs;
-                return wait_refs(&client, &targets, timeout).await;
+                return Ok(if show::wait_refs(&client, &refs, timeout).await? { ExitCode::SUCCESS } else { ExitCode::FAILURE });
             }
             for (k, ns, n) in &refs {
                 let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &api_resource(k));
                 let obj = api.get(n).await.with_context(|| format!("找不到 {} {n}（命名空间 {ns}）", k.kind))?;
-                print_status(k, &obj);
+                show::print_status(k, &obj);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -276,9 +299,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Install { image, crds_only } => {
+        Cmd::Credential { action: CredentialCmd::Set { name, tenant } } => {
             let client = client().await?;
-            install::install(&client, &image, crds_only).await?;
+            credential::set(&client, &name, &tenant).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Install { image, pg_image, no_packages, crds_only } => {
+            let client = client().await?;
+            install::install(&client, &install::Images { kernel: image, pg: pg_image }, crds_only, no_packages).await?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -305,137 +333,9 @@ fn resolve_refs(
     Ok(vec![(k, ns, name)])
 }
 
-fn app_status(obj: &DynamicObject) -> Option<AppStatus> {
-    obj.data.get("status").and_then(|s| serde_json::from_value(s.clone()).ok())
-}
-
-fn print_table(kind: &KindInfo, items: &[DynamicObject]) {
-    if items.is_empty() {
-        println!("没有 {} 对象", kind.kind);
-        return;
-    }
-    let rows: Vec<[String; 5]> = items
-        .iter()
-        .map(|o| {
-            let st = app_status(o);
-            [
-                o.metadata.namespace.clone().unwrap_or_default(),
-                o.metadata.name.clone().unwrap_or_default(),
-                st.as_ref().map(|s| s.phase.to_string()).unwrap_or_else(|| "-".into()),
-                st.as_ref().map(|s| format!("{}/{}", s.ready_replicas, s.desired_replicas)).unwrap_or_else(|| "-".into()),
-                st.and_then(|s| s.message).unwrap_or_default(),
-            ]
-        })
-        .collect();
-    let head = ["命名空间", "名称", "阶段", "就绪", "说明"];
-    let width = |i: usize| rows.iter().map(|r| display_width(&r[i])).chain([display_width(head[i])]).max().unwrap_or(0);
-    let w: Vec<usize> = (0..4).map(width).collect();
-    let line = |cols: [&str; 5]| {
-        let mut s = String::new();
-        for (i, c) in cols.iter().enumerate() {
-            s.push_str(c);
-            if i < 4 {
-                s.push_str(&" ".repeat(w[i] - display_width(c) + 2));
-            }
-        }
-        println!("{}", s.trim_end());
-    };
-    line(head);
-    for r in &rows {
-        line([&r[0], &r[1], &r[2], &r[3], &r[4]]);
-    }
-}
-
-/// 终端显示宽度：中日韩字符占两格
-fn display_width(s: &str) -> usize {
-    s.chars().map(|c| if (c as u32) >= 0x1100 { 2 } else { 1 }).sum()
-}
-
-fn print_status(kind: &KindInfo, obj: &DynamicObject) {
-    let ns = obj.metadata.namespace.clone().unwrap_or_default();
-    let name = obj.metadata.name.clone().unwrap_or_default();
-    println!("{} {name}（命名空间 {ns}）", kind.kind);
-    match app_status(obj) {
-        None => println!("  尚无状态：内核还没有处理它，或内核尚未支持此类对象"),
-        Some(st) => {
-            println!("  阶段：{}", st.phase);
-            println!("  就绪：{}/{}", st.ready_replicas, st.desired_replicas);
-            if let Some(m) = &st.message {
-                println!("  说明：{m}");
-            }
-            for e in &st.endpoints {
-                println!("  访问地址：{e}");
-            }
-            let generation = obj.metadata.generation;
-            if st.observed_generation.is_some() && st.observed_generation != generation {
-                println!("  注意：内核尚未处理最新一次提交");
-            }
-        }
-    }
-}
-
 async fn wait_all(client: &Client, targets: &[Target], timeout: u64) -> Result<ExitCode> {
-    let refs: Vec<_> = targets.iter().filter(|t| t.kind.kind == "App").map(|t| (t.kind, t.namespace.clone(), t.name.clone())).collect();
-    if refs.is_empty() {
-        println!("没有需要等待的 App");
-        return Ok(ExitCode::SUCCESS);
-    }
-    wait_refs(client, &refs, timeout).await
-}
-
-/// 等待 App 进入 Running 或终止阶段，阶段变化时打印
-async fn wait_refs(client: &Client, refs: &[(&'static KindInfo, String, String)], timeout: u64) -> Result<ExitCode> {
-    let start = std::time::Instant::now();
-    let mut last: BTreeMap<String, String> = BTreeMap::new();
-    let mut ok = true;
-    for (k, ns, n) in refs {
-        if k.kind != "App" {
-            println!("{} {n}：内核尚未协调此类对象，跳过等待", k.kind);
-            continue;
-        }
-        let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &api_resource(k));
-        let key = format!("{ns}/{n}");
-        loop {
-            let obj = api.get(n).await.with_context(|| format!("找不到 App {n}（命名空间 {ns}）"))?;
-            let fresh = app_status(&obj).filter(|s| s.observed_generation.is_some() && s.observed_generation == obj.metadata.generation);
-            let line = match &fresh {
-                Some(s) => format!(
-                    "{} {}/{}{}",
-                    s.phase,
-                    s.ready_replicas,
-                    s.desired_replicas,
-                    s.message.as_ref().map(|m| format!(" {m}")).unwrap_or_default()
-                ),
-                None => "等待内核处理".into(),
-            };
-            if last.get(&key) != Some(&line) {
-                println!("[{:>5.1}s] App {n}：{line}", start.elapsed().as_secs_f32());
-                last.insert(key.clone(), line);
-            }
-            match fresh.map(|s| s.phase) {
-                Some(AppPhase::Running) => {
-                    if let Some(s) = app_status(&obj) {
-                        for e in s.endpoints {
-                            println!("        访问地址：{e}");
-                        }
-                    }
-                    break;
-                }
-                Some(p) if p.is_terminal() => {
-                    ok = false;
-                    break;
-                }
-                _ => {}
-            }
-            if start.elapsed() > Duration::from_secs(timeout) {
-                println!("等待超时（{timeout} 秒）：App {n}");
-                ok = false;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
-    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    let refs: Vec<_> = targets.iter().map(|t| (t.kind, t.namespace.clone(), t.name.clone())).collect();
+    Ok(if show::wait_refs(client, &refs, timeout).await? { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 #[cfg(test)]
@@ -461,12 +361,6 @@ mod tests {
         let m = "failed to create typed patch object (f-acme-shop-dev/typo; fuheng.dev/v0, Kind=App): .spec.replica: field not declared in schema";
         assert_eq!(undeclared_field(m).as_deref(), Some(".spec.replica"));
         assert_eq!(undeclared_field("spec.replicas: Invalid value"), None);
-    }
-
-    #[test]
-    fn cjk_width() {
-        assert_eq!(display_width("阶段"), 4);
-        assert_eq!(display_width("Running"), 7);
     }
 
     #[test]

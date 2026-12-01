@@ -9,7 +9,6 @@ spec:
   source: { type: repo, repo: "git://repo.internal/jeepay/jeepay.git", ref: main, stack: java-spring-boot }
   ports:
     - { name: http, port: 9216 }
-  env:
-    - { name: DB_PASSWORD, credentialRef: { credential: jeepay-db, key: password } }
-  dependsOn:
-    - { kind: Data, name: jeepay-mysql }
+  scaleToZero: true
+  init:
+    - { name: migrate, command: [java, -jar, migrate.jar] }

@@ -6,6 +6,8 @@
 use kube::CustomResource;
 use serde::{Deserialize, Serialize};
 
+use crate::status::Phase;
+
 /// CRD 由契约生成（contract/crds），这里关闭 schema 生成，只用于读写。
 #[derive(CustomResource, Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[kube(group = "fuheng.dev", version = "v0", kind = "App", plural = "apps", namespaced, status = "AppStatus", schema = "disabled")]
@@ -112,39 +114,10 @@ pub struct ObjectRef {
     pub project: Option<String>,
 }
 
-/// App 的运行阶段。契约尚未定义对象状态，这是内核迭代 1 的约定
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum AppPhase {
-    /// 已接收，尚未处理
-    #[default]
-    Pending,
-    /// 正在创建或滚动更新
-    Progressing,
-    /// 期望的副本全部就绪
-    Running,
-    /// 部署失败（如超过进度期限、镜像拉取失败、反复崩溃）
-    Failed,
-    /// 描述合法，但用到了内核当前版本尚不支持的能力
-    Unsupported,
-}
-
-impl AppPhase {
-    /// 不会再自行变化、需要人处理的阶段
-    pub fn is_terminal(self) -> bool {
-        matches!(self, AppPhase::Failed | AppPhase::Unsupported)
-    }
-}
-
-impl std::fmt::Display for AppPhase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
-    }
-}
-
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStatus {
-    pub phase: AppPhase,
+    pub phase: Phase,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default)]
@@ -189,7 +162,7 @@ gracefulShutdown: 30s
 
     #[test]
     fn status_roundtrip() {
-        let st = AppStatus { phase: AppPhase::Running, ready_replicas: 2, desired_replicas: 2, ..Default::default() };
+        let st = AppStatus { phase: Phase::Running, ready_replicas: 2, desired_replicas: 2, ..Default::default() };
         let v = serde_json::to_value(&st).unwrap();
         assert_eq!(v["phase"], "Running");
         assert!(v.get("message").is_none());

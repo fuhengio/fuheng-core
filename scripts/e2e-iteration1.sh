@@ -63,7 +63,7 @@ step "6. 尚不支持的能力：如实报告，不假装成功"
 $FH apply -f $EX/unsupported.yaml --wait --timeout 30; rc=$?
 check "进入 Unsupported 阶段，命令以失败退出" "[ $rc -ne 0 ] && [ \"\$(kubectl -n $NS get app payment -o jsonpath='{.status.phase}')\" = Unsupported ]"
 check "说明里列出缺少的全部能力" \
-  "kubectl -n $NS get app payment -o jsonpath='{.status.message}' | grep -q 'source.type=repo' && kubectl -n $NS get app payment -o jsonpath='{.status.message}' | grep -q credentialRef && kubectl -n $NS get app payment -o jsonpath='{.status.message}' | grep -q dependsOn"
+  "kubectl -n $NS get app payment -o jsonpath='{.status.message}' | grep -q 'source.type=repo' && kubectl -n $NS get app payment -o jsonpath='{.status.message}' | grep -q scaleToZero && kubectl -n $NS get app payment -o jsonpath='{.status.message}' | grep -q init"
 check "没有为它创建工作负载" "! kubectl -n $NS get deploy payment >/dev/null 2>&1"
 
 step "7. 部署失败：给出原因"

@@ -1,0 +1,30 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "pg-hosted"
+description = "PostgreSQL 托管级参考能力包：按契约生命周期接口提供 data.relational/postgres"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+fuheng-api.workspace = true
+fuheng-proto.workspace = true
+anyhow.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+prost-types.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-stream = "0.1"
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

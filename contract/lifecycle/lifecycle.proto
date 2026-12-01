@@ -1,0 +1,375 @@
+// Copyright 2026 成都商盟互动科技有限公司
+// SPDX-License-Identifier: Apache-2.0
+
+// 生命周期契约：内核与提供者适配器之间的接口。
+//
+// 内核通过这个接口驱动提供者收敛到期望状态。所有会改变状态的方法都是异步的：
+// 立即返回一个 Operation，内核用 GetOperation 轮询或续跑。
+//
+// 每个方法的幂等、超时和失败语义见 semantics.md。
+// 托管级提供者只需实现标注为"托管级必须"的方法，其余返回 UNSUPPORTED。
+
+syntax = "proto3";
+
+package fuheng.contract.v0;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/struct.proto";
+
+service ProviderLifecycle {
+  // ---- 自描述 ----
+  // 返回提供者支持的能力、合规级别、动作和可调参数。必须与 Provider 清单一致。
+  rpc Describe(DescribeRequest) returns (DescribeResponse);
+
+  // ---- 实例生命周期（托管级必须）----
+  rpc Install(InstallRequest) returns (Operation);
+  rpc Configure(ConfigureRequest) returns (Operation);
+  rpc Start(InstanceRequest) returns (Operation);
+  rpc Stop(StopRequest) returns (Operation);
+  rpc Uninstall(UninstallRequest) returns (Operation);
+  rpc Health(HealthRequest) returns (HealthResponse);
+
+  // ---- 备份与恢复（托管级必须）----
+  rpc Backup(BackupRequest) returns (Operation);
+  rpc Restore(RestoreRequest) returns (Operation);
+  rpc VerifyBackup(VerifyBackupRequest) returns (Operation);
+
+  // ---- 升级、回滚、扩缩（完整级必须）----
+  rpc Upgrade(UpgradeRequest) returns (Operation);
+  rpc Rollback(RollbackRequest) returns (Operation);
+  rpc Scale(ScaleRequest) returns (Operation);
+
+  // ---- 运维动作 ----
+  // 执行清单中声明的动作。内核在调用前已按动作类别完成白名单校验和审批。
+  rpc ExecuteAction(ExecuteActionRequest) returns (Operation);
+
+  // ---- 操作查询与取消 ----
+  rpc GetOperation(GetOperationRequest) returns (Operation);
+  rpc CancelOperation(CancelOperationRequest) returns (Operation);
+
+  // ---- 数据能力（完整级必须，仅数据类提供者）----
+  rpc DescribeSchema(DescribeSchemaRequest) returns (DescribeSchemaResponse);
+  rpc CreateBranch(CreateBranchRequest) returns (Operation);
+  rpc DeleteBranch(DeleteBranchRequest) returns (Operation);
+  rpc SubscribeChanges(SubscribeChangesRequest) returns (stream ChangeEvent);
+  rpc ApplyTombstones(ApplyTombstonesRequest) returns (Operation);
+}
+
+// ===================== 公共消息 =====================
+
+// 每个会改变状态的请求都带这个上下文。
+message OperationContext {
+  // 幂等键，由内核生成并保证全局唯一（见 semantics.md 的 K7）。
+  // 同一个键重复调用必须返回同一个 Operation，不得重复执行。
+  // 同一个键配不同的参数，返回 CONFLICT。
+  string idempotency_key = 1;
+
+  // 所属计划和步骤。恢复类和区间内调整类动作没有计划，此时为空。
+  string plan_id = 2;
+  string step_id = 3;
+
+  // 作用域。tenant 为空且 platform 为 true 表示平台级。
+  string tenant = 4;
+  string project = 5;
+  string env = 6;
+  bool platform = 7;
+
+  // 截止时间。超过后提供者应停止并返回 DEADLINE_EXCEEDED，状态必须可续跑或可回滚。
+  google.protobuf.Timestamp deadline = 8;
+
+  // 试运行：只做校验并返回将要发生的事，不改变任何状态。
+  bool dry_run = 9;
+}
+
+message Operation {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    ACCEPTED = 1;
+    RUNNING = 2;
+    SUCCEEDED = 3;
+    FAILED = 4;
+    // 部分完成后停止。completed_substeps 给出已完成的部分，内核据此续跑或回滚。
+    PARTIAL = 5;
+    CANCELLED = 6;
+  }
+
+  string id = 1;
+  State state = 2;
+  int32 progress_percent = 3;
+  repeated string completed_substeps = 4;
+  Error error = 5;
+  map<string, string> outputs = 6;
+
+  // 失败或部分完成时，当前状态是否可以安全地原地重试。
+  bool retry_safe = 7;
+  // 失败或部分完成时，是否可以安全地回滚到操作之前。
+  bool rollback_safe = 8;
+
+  google.protobuf.Timestamp started_at = 9;
+  google.protobuf.Timestamp finished_at = 10;
+}
+
+message Error {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    INVALID_ARGUMENT = 1;      // 参数不合法，重试无意义
+    PRECONDITION_FAILED = 2;   // 前提不成立，如目标副本不健康
+    UNSUPPORTED = 3;           // 该合规级别不提供此方法
+    CONFLICT = 4;              // 幂等键相同但参数不同，或与进行中的操作冲突
+    RESOURCE_EXHAUSTED = 5;    // 资源不足
+    DEADLINE_EXCEEDED = 6;
+    UNAVAILABLE = 7;           // 暂时不可用，可重试
+    INTERNAL = 8;
+    DATA_LOSS_RISK = 9;        // 继续执行可能丢数据，提供者主动停止
+    FORBIDDEN_EFFECT = 10;     // 动作会产生其类别不允许的副作用
+  }
+
+  Code code = 1;
+  string message = 2;
+  bool retryable = 3;
+  // 可行的修复建议，供运维 Agent 和人阅读。
+  string remediation = 4;
+}
+
+message InstanceRef {
+  // 实例编号，由内核分配并保证全局唯一（见 semantics.md 的 K7）
+  string instance_id = 1;
+}
+
+// ===================== 自描述 =====================
+
+message DescribeRequest {}
+
+message DescribeResponse {
+  string provider = 1;
+  string capability = 2;
+  string contract_version = 3;
+  string conformance_level = 4;   // hosted | full
+  repeated string engine_versions = 5;
+  repeated ActionDescriptor actions = 6;
+  repeated string supported_methods = 7;
+}
+
+message ActionDescriptor {
+  string name = 1;
+  string action_class = 2;
+  string description = 3;
+  // 动作参数的 JSON Schema。
+  google.protobuf.Struct params_schema = 4;
+}
+
+// ===================== 实例生命周期 =====================
+
+message InstallRequest {
+  OperationContext context = 1;
+  string instance_id = 2;
+  string engine_version = 3;
+  // 对象的 spec，已由内核校验。
+  google.protobuf.Struct spec = 4;
+  Resources resources = 5;
+  // 凭证的短期引用，不含密钥值。
+  repeated SecretMount secrets = 6;
+}
+
+message Resources {
+  string cpu = 1;
+  string memory = 2;
+  string storage = 3;
+  int32 replicas = 4;
+}
+
+message SecretMount {
+  string name = 1;
+  string ref = 2;
+}
+
+message ConfigureRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  google.protobuf.Struct spec = 3;
+  repeated SecretMount secrets = 4;
+  // 为 true 时提供者不得重启实例；做不到则返回 PRECONDITION_FAILED。
+  bool no_restart = 5;
+}
+
+message InstanceRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+}
+
+message StopRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  // 优雅停止的等待时间，超过后强制停止。
+  int32 grace_seconds = 3;
+}
+
+message UninstallRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  // 是否保留数据卷。默认必须为 true；为 false 属于 data.delete 类动作。
+  bool keep_data = 3;
+}
+
+message HealthRequest {
+  InstanceRef instance = 1;
+}
+
+message HealthResponse {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    HEALTHY = 1;
+    DEGRADED = 2;
+    UNHEALTHY = 3;
+    UNKNOWN = 4;
+  }
+  Status status = 1;
+  string detail = 2;
+  repeated ReplicaHealth replicas = 3;
+}
+
+message ReplicaHealth {
+  string replica_id = 1;
+  HealthResponse.Status status = 2;
+  string role = 3;                // primary | replica
+  int64 replication_lag_ms = 4;
+}
+
+// ===================== 备份与恢复 =====================
+
+message BackupRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  // full | incremental。托管级只要求 full。
+  string type = 3;
+  string destination = 4;
+}
+
+message RestoreRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  string backup_id = 3;
+  // 时间点恢复的目标时间。托管级可返回 UNSUPPORTED。
+  google.protobuf.Timestamp point_in_time = 4;
+  // 恢复到新实例而不是覆盖原实例。恢复演练必须用这种方式。
+  string target_instance_id = 5;
+}
+
+message VerifyBackupRequest {
+  OperationContext context = 1;
+  string backup_id = 2;
+  // 恢复到的临时实例，验证后销毁。
+  string scratch_instance_id = 3;
+}
+
+// ===================== 升级、回滚、扩缩 =====================
+
+message UpgradeRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  string target_engine_version = 3;
+}
+
+message RollbackRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  // 要撤销的操作。
+  string operation_id = 3;
+  string snapshot_ref = 4;
+}
+
+message ScaleRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  Resources target = 3;
+}
+
+// ===================== 运维动作 =====================
+
+message ExecuteActionRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  string action = 3;
+  google.protobuf.Struct params = 4;
+}
+
+// ===================== 操作 =====================
+
+message GetOperationRequest {
+  string operation_id = 1;
+}
+
+message CancelOperationRequest {
+  string operation_id = 1;
+}
+
+// ===================== 数据能力 =====================
+
+message DescribeSchemaRequest {
+  InstanceRef instance = 1;
+}
+
+message DescribeSchemaResponse {
+  repeated TableSchema tables = 1;
+}
+
+message TableSchema {
+  string name = 1;
+  repeated ColumnSchema columns = 2;
+}
+
+message ColumnSchema {
+  string name = 1;
+  string type = 2;
+  bool nullable = 3;
+  string comment = 4;
+}
+
+message CreateBranchRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  string branch_id = 3;
+  // 存活期限，到期由内核调用 DeleteBranch。
+  google.protobuf.Timestamp expires_at = 4;
+  // 是否带数据。默认只带结构；带数据的分支分级不低于来源。
+  bool with_data = 5;
+}
+
+message DeleteBranchRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  string branch_id = 3;
+}
+
+message SubscribeChangesRequest {
+  InstanceRef instance = 1;
+  // 从这个位点之后开始。为空表示从当前位置开始。
+  string after_position = 2;
+  repeated string tables = 3;
+}
+
+// 变更数据流的事件。同一个 key 的事件按 position 有序；消费方按 (source, position) 去重。
+message ChangeEvent {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    INSERT = 1;
+    UPDATE = 2;
+    DELETE = 3;
+  }
+  string source = 1;
+  string position = 2;
+  string table = 3;
+  Op op = 4;
+  google.protobuf.Struct key = 5;
+  google.protobuf.Struct after = 6;
+  google.protobuf.Timestamp committed_at = 7;
+}
+
+// 把删除请求的墓碑应用到实例、分支或刚恢复的快照上，防止已删数据复活。
+message ApplyTombstonesRequest {
+  OperationContext context = 1;
+  InstanceRef instance = 2;
+  string branch_id = 3;
+  // 从这个墓碑序号之后开始应用。
+  int64 after_seq = 4;
+}

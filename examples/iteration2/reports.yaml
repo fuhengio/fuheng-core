@@ -1,0 +1,44 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 指定账号与独立实例：平台生成凭证 reports-account，数据对象用它作为访问账号，
+# 应用既从依赖注入拿到连接信息，也用 credentialRef 单独引用口令。
+apiVersion: fuheng.dev/v0
+kind: Credential
+metadata: { name: reports-account, tenant: acme }
+spec:
+  type: password
+  version: 1
+  generate: true
+---
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: reports-db, tenant: acme, project: shop, env: dev }
+spec:
+  model: relational
+  protocol: postgres
+  data_class: confidential
+  instance: dedicated
+  resources: { cpu: 100m, memory: 256Mi }
+  credential: { credential: reports-account }
+---
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: reports, tenant: acme, project: shop, env: dev }
+spec:
+  source:
+    type: image
+    image: "docker.io/library/postgres:17-alpine"
+    command:
+      - sh
+      - -c
+      - >-
+        PGPASSWORD="$REPORT_DB_PASSWORD" psql -h "$FUHENG_REPORTS_DB_HOST" -U "$FUHENG_REPORTS_DB_USERNAME"
+        -d "$FUHENG_REPORTS_DB_DATABASE" -v ON_ERROR_STOP=1 -q -c "SELECT 1"
+        && echo "connected as $FUHENG_REPORTS_DB_USERNAME"
+        && exec sleep infinity
+  dependsOn:
+    - { kind: Data, name: reports-db }
+  env:
+    - { name: REPORT_DB_PASSWORD, credentialRef: { credential: reports-account, key: password } }
+  gracefulShutdown: 1s

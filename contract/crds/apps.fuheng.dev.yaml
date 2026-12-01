@@ -293,6 +293,31 @@ spec:
                     default: true
           status:
             type: object
-            x-kubernetes-preserve-unknown-fields: true
+            properties:
+              phase:
+                enum:
+                - Pending
+                - Progressing
+                - Running
+                - Failed
+                - Unsupported
+                - Deleting
+                type: string
+              message:
+                type: string
+              observedGeneration:
+                type: integer
+                minimum: 0
+              readyReplicas:
+                type: integer
+                minimum: 0
+              desiredReplicas:
+                type: integer
+                minimum: 0
+              endpoints:
+                description: 集群内访问地址，如 web.f-acme-shop-dev.svc:80
+                type: array
+                items:
+                  type: string
         required:
         - spec

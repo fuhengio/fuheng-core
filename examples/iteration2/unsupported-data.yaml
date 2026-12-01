@@ -1,0 +1,21 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 没有对应能力包的协议，以及参考能力包做不到的写法：都应如实报告
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: legacy-mysql, tenant: acme, project: shop, env: dev }
+spec:
+  model: relational
+  protocol: mysql
+  data_class: internal
+---
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: ha-db, tenant: acme, project: shop, env: dev }
+spec:
+  model: relational
+  protocol: postgres
+  data_class: internal
+  replicas: { min: 2, max: 3 }
+  backup: { schedule: "0 3 * * *", retention: 7d }
