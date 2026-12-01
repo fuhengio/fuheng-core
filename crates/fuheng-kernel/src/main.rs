@@ -7,19 +7,21 @@
 //! Data（经能力提供者创建）、App（等依赖就绪、注入连接信息，再创建工作负载）。
 
 mod app;
+mod ca;
 mod common;
 mod credential;
 mod data;
 mod deps;
 mod plan;
 mod provider;
+mod route;
 mod status;
 mod workload;
 
 use std::{fmt::Debug, sync::Arc, time::Duration};
 
-use fuheng_api::{App, Credential, Data, KERNEL_MANAGER, keystore::KEYSTORE_LABEL, labels, plan::Plan};
-use futures::{Stream, StreamExt, future::join4, stream::select};
+use fuheng_api::{App, Credential, Data, KERNEL_MANAGER, Route, keystore::KEYSTORE_LABEL, labels, plan::Plan};
+use futures::{Stream, StreamExt, future::join5, stream::select};
 use k8s_openapi::api::{
     apps::v1::Deployment,
     core::v1::{Secret, Service},
@@ -91,7 +93,13 @@ async fn main() -> anyhow::Result<()> {
         .shutdown_on_signal()
         .run(plan::reconcile, on_error, ctx.clone())
         .for_each(drain);
-    join4(apps, data, creds, plans).await;
+    // 应用的状态变化（如就绪）要反映到入口上
+    let routes = Controller::new(Api::<Route>::all(client.clone()), watcher::Config::default())
+        .reconcile_all_on(changes::<App>(&client))
+        .shutdown_on_signal()
+        .run(route::reconcile, on_error, ctx.clone())
+        .for_each(drain);
+    join5(apps, data, creds, plans, routes).await;
     info!("符衡内核已退出");
     Ok(())
 }

@@ -67,16 +67,17 @@ pub struct Inputs<'a> {
     pub delete: Value,
 }
 
-/// 变更的执行顺序：先凭证、再数据、再其他、最后应用；删除反过来，先删应用
+/// 变更的执行顺序：先凭证、再数据、再其他、再应用、最后入口；删除反过来，先删入口和应用
 pub fn order(items: &mut [Item]) {
     let rank = |i: &Item| {
         let k = match i.kind.as_str() {
             "Credential" => 0,
             "Data" => 1,
             "App" => 3,
+            "Route" => 4,
             _ => 2,
         };
-        if i.op == "delete" { (0, 3 - k) } else { (1, k) }
+        if i.op == "delete" { (0, 4 - k) } else { (1, k) }
     };
     items.sort_by_key(|i| (rank(i), i.name.clone()));
 }
@@ -284,7 +285,11 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
     if auto_ok {
         st.approval = Some(Approval {
             mode: if inp.rollback_of.is_some() { "auto".into() } else { mode },
-            approved_by: Some(Actor { kind: "system".into(), id: if inp.rollback_of.is_some() { "rollback" } else { "policy" }.into() }),
+            approved_by: Some(Actor {
+                kind: "system".into(),
+                id: if inp.rollback_of.is_some() { "rollback" } else { "policy" }.into(),
+                on_behalf_of: None,
+            }),
             approved_at: Some(inp.now.clone()),
             approved_hash: Some(hash),
         });
@@ -321,7 +326,7 @@ mod tests {
             id: "plan-abc12345".into(),
             tenant: "acme".into(),
             env: env.map(String::from),
-            created_by: Actor { kind: "human".into(), id: "alice".into() },
+            created_by: Actor { kind: "human".into(), id: "alice".into(), on_behalf_of: None },
             now: "2026-12-01T00:00:00Z".into(),
             expires_at: "2026-12-02T00:00:00Z".into(),
             rules,

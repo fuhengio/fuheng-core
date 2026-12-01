@@ -12,13 +12,13 @@ TARGET=x86_64-unknown-linux-musl
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/fuheng-target}"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
-cargo build --release --locked --target "$TARGET" -p fuheng-kernel -p fuheng-cli -p pg-hosted
+cargo build --release --locked --target "$TARGET" -p fuheng-kernel -p fuheng-cli -p pg-hosted -p fuheng-gateway
 BIN="$CARGO_TARGET_DIR/$TARGET/release"
 mkdir -p dist
-cp "$BIN/fuheng-kernel" "$BIN/pg-hosted" "$BIN/fuheng" "$BIN/fh" dist/
+cp "$BIN/fuheng-kernel" "$BIN/pg-hosted" "$BIN/fuheng-gateway" "$BIN/fuheng" "$BIN/fh" dist/
 ls -l dist/ | awk 'NR>1 {printf "  %-14s %6.1f MiB\n", $9, $5/1048576}'
 
-for pair in "fuheng-kernel:kernel" "pg-hosted:pg-hosted"; do
+for pair in "fuheng-kernel:kernel" "pg-hosted:pg-hosted" "fuheng-gateway:gateway"; do
   bin=${pair%%:*}; repo=${pair##*:}
   python3 scripts/oci_image.py "dist/$bin" "dist/$bin-image.tar" "fuheng/$repo:$VERSION"
   if [ "${1:-}" != "--no-import" ]; then

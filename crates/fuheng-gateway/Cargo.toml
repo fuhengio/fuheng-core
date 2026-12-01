@@ -1,0 +1,30 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "fuheng-gateway"
+description = "符衡入口网关基础版：按 Route 转发 HTTP/HTTPS，按域名选证书，限流"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+fuheng-api.workspace = true
+anyhow.workspace = true
+bytes = "1"
+futures.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
+k8s-openapi.workspace = true
+kube.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

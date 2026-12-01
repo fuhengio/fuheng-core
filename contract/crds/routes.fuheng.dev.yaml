@@ -145,6 +145,48 @@ spec:
               message: 四层入口不能带 HTTP 设置或灰度
           status:
             type: object
-            x-kubernetes-preserve-unknown-fields: true
+            properties:
+              phase:
+                enum:
+                - Pending
+                - Progressing
+                - Running
+                - Failed
+                - Unsupported
+                - Deleting
+                type: string
+              message:
+                type: string
+              observedGeneration:
+                type: integer
+                minimum: 0
+              host:
+                type: string
+                description: 生效的域名；描述里没写时为平台分配的子域名
+              url:
+                type: string
+                description: 访问地址，如 https://web-shop-dev.acme.fuheng.local/
+              backend:
+                description: 入口网关转发到的集群内服务
+                type: object
+                properties:
+                  service:
+                    type: string
+                  port:
+                    type: integer
+              tls:
+                type: object
+                properties:
+                  mode:
+                    type: string
+                  secret:
+                    type: string
+                    description: 证书所在的 Secret（与 Route 同命名空间）
+                  issuer:
+                    type: string
+                    description: 签发者，如 platform-ca、acme、custom
+                  notAfter:
+                    type: string
+                    description: 证书到期时间（RFC 3339）
         required:
         - spec

@@ -59,11 +59,20 @@ pub struct ObjectRef {
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct Actor {
     #[serde(rename = "type")]
     pub kind: String,
     pub id: String,
+    /// Agent 所代表的用户（契约 plan.schema.yaml 的 actor.onBehalfOf）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
 }
+
+/// Agent 的服务账号上记下它代表哪个用户，由 fuheng agent create 写入
+pub const ON_BEHALF_OF_ANNOTATION: &str = "fuheng.dev/on-behalf-of";
+/// 租户的 Agent 在各命名空间获得只读和提交计划权限的角色
+pub const AGENT_ROLE: &str = "fuheng-agent";
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]

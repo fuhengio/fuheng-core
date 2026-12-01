@@ -21,6 +21,8 @@ path = "src/bin/fh.rs"
 [dependencies]
 fuheng-api.workspace = true
 anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form"] }
+base64 = "0.22"
 clap.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true

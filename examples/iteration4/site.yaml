@@ -1,0 +1,22 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 一个 Web 应用加一个对外入口：没写域名，平台分配子域名；tls.mode 默认 auto，开发环境由平台根证书签发
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: site, tenant: demo, project: shop, env: dev }
+spec:
+  source: { type: image, image: "docker.io/library/nginx:1.27-alpine" }
+  ports: [ { name: http, port: 80 } ]
+  health: { path: / }
+  resources: { cpu: 20m, memory: 32Mi }
+  gracefulShutdown: 1s
+---
+apiVersion: fuheng.dev/v0
+kind: Route
+metadata: { name: site, tenant: demo, project: shop, env: dev }
+spec:
+  type: http
+  target: { app: site, port: http }
+  http:
+    rateLimit: { requestsPerSecond: 5 }

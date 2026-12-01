@@ -16,10 +16,14 @@ use serde_json::Value;
 
 pub const DEFAULT_IMAGE: &str = concat!("fuheng/kernel:", env!("CARGO_PKG_VERSION"));
 pub const DEFAULT_PG_IMAGE: &str = concat!("fuheng/pg-hosted:", env!("CARGO_PKG_VERSION"));
+pub const DEFAULT_GATEWAY_IMAGE: &str = concat!("fuheng/gateway:", env!("CARGO_PKG_VERSION"));
 
 pub struct Images {
     pub kernel: String,
     pub pg: String,
+    pub gateway: String,
+    /// 平台分配子域名用的基础域名
+    pub base_domain: String,
 }
 
 /// 契约 CRD，来自 contract/crds（scripts/sync-contract.sh 同步）
@@ -36,6 +40,7 @@ const CRDS: &[(&str, &str)] = &[
 ];
 const CONTRACT_REF: &str = include_str!("../../../contract/CONTRACT_REF");
 const KERNEL_MANIFEST: &str = include_str!("../../../deploy/kernel.yaml");
+const GATEWAY_MANIFEST: &str = include_str!("../../../deploy/gateway.yaml");
 /// 准入策略：谁能提交、谁能批准、谁能直接写对象（契约 planrequest Q1～Q5）
 const ADMISSION_MANIFEST: &str = include_str!("../../../deploy/admission.yaml");
 /// 参考能力包：(名称, 清单, 镜像占位符)。每个包用自己的字段管理者写入，
@@ -144,6 +149,14 @@ pub async fn install(client: &Client, images: &Images, crds_only: bool, no_packa
         println!("  {}", apply(client, &d, "fuheng-install").await?);
     }
     wait_deployment(client, "fuheng-kernel").await?;
+    let cfg = serde_json::json!({ "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": { "name": "fuheng-config", "namespace": "fuheng-system" }, "data": { "baseDomain": images.base_domain } });
+    println!("  {}（基础域名 {}）", apply(client, &cfg, "fuheng-install").await?, images.base_domain);
+    println!("部署入口网关（镜像 {}）", images.gateway);
+    for d in docs(&GATEWAY_MANIFEST.replace("GATEWAY_IMAGE", &images.gateway))? {
+        println!("  {}", apply(client, &d, "fuheng-install").await?);
+    }
+    wait_deployment(client, "fuheng-gateway").await?;
     println!("安装准入策略");
     for d in docs(ADMISSION_MANIFEST)? {
         println!("  {}", apply(client, &d, "fuheng-install").await?);
@@ -173,12 +186,13 @@ mod tests {
             resource_of(d[0]["apiVersion"].as_str().unwrap(), d[0]["kind"].as_str().unwrap()).unwrap();
         }
         let k = docs(KERNEL_MANIFEST).unwrap();
-        assert_eq!(k.len(), 5);
+        assert_eq!(k.len(), 6);
         for d in &k {
             resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
         }
         assert!(KERNEL_MANIFEST.contains("image: KERNEL_IMAGE"));
-        for d in docs(ADMISSION_MANIFEST).unwrap() {
+        assert!(GATEWAY_MANIFEST.contains("image: GATEWAY_IMAGE"));
+        for d in docs(GATEWAY_MANIFEST).unwrap().iter().chain(docs(ADMISSION_MANIFEST).unwrap().iter()) {
             resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
         }
         for (name, text, placeholder) in PACKAGES {

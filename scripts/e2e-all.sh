@@ -7,7 +7,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 rc=0
-for i in "${@:-1 2 3}"; do
+for i in "${@:-1 2 3 4}"; do
   for n in $i; do
     echo "##### 迭代 $n"
     bash "scripts/e2e-iteration$n.sh" 2>&1 | grep -E "  失败|用时|PSS|通过 [0-9]+ 项"

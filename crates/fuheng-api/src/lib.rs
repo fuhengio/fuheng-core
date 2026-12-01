@@ -15,12 +15,14 @@ pub mod keystore;
 pub mod kinds;
 pub mod naming;
 pub mod plan;
+pub mod route;
 pub mod status;
 pub mod units;
 
 pub use app::{App, AppSpec, AppStatus};
 pub use data::{Credential, CredentialSpec, CredentialStatus, Data, DataSpec, DataStatus};
 pub use kinds::{KINDS, KindInfo, Scope};
+pub use route::{Route, RouteSpec, RouteStatus};
 pub use status::Phase;
 
 /// API 组

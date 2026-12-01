@@ -4,11 +4,12 @@
 
 ## 现状
 
-M1 开发中。已完成三个迭代：
+M1 开发中。已完成四个迭代：
 
 - 迭代 1：写一份 App 描述，用命令行提交，内核把它跑起来。见 [docs/m1-iteration1.md](docs/m1-iteration1.md)。
 - 迭代 2：PostgreSQL 参考能力包按契约接入，App 声明依赖后自动连上，凭证走 Credential。见 [docs/m1-iteration2.md](docs/m1-iteration2.md)。
 - 迭代 3：任何变更先出计划，批准后才执行，失败自动回滚；AI 助手绕不过计划，也不能替人批准。见 [docs/m1-iteration3.md](docs/m1-iteration3.md)。
+- 迭代 4：AI 助手经 MCP 接入，在对话里完成提交计划到查看结果的全过程；入口网关自动配域名和证书。见 [docs/m1-iteration4.md](docs/m1-iteration4.md)。
 
 M0 技术摸底的结论见 [spikes/README.md](spikes/README.md)。
 
@@ -21,7 +22,8 @@ M0 技术摸底的结论见 [spikes/README.md](spikes/README.md)。
 | [crates/fuheng-api](crates/fuheng-api) | 契约对象的 Rust 类型、对象注册表、命名空间规则 |
 | [crates/fuheng-proto](crates/fuheng-proto) | 契约生命周期接口的 gRPC 代码，内核与提供者共用 |
 | [crates/fuheng-kernel](crates/fuheng-kernel) | 内核控制器：协调 App、Data、Credential，回写状态 |
-| [crates/fuheng-cli](crates/fuheng-cli) | 命令行 `fuheng`，简写 `fh` |
+| [crates/fuheng-cli](crates/fuheng-cli) | 命令行 `fuheng`（简写 `fh`）：提交计划、审批页、MCP 服务、Agent 身份 |
+| [crates/fuheng-gateway](crates/fuheng-gateway) | 入口网关基础版：按 Route 转发，按域名选证书，限流 |
 | [packages/pg-hosted](packages/pg-hosted) | PostgreSQL 托管级参考能力包 |
 | [contract/](contract/) | 所依赖的契约版本：CRD、对象注册表、生命周期接口，用 `scripts/sync-contract.sh` 从契约仓库同步 |
 | [deploy/](deploy/) | 内核与参考能力包的部署清单，由 `fuheng install` 使用 |
@@ -51,6 +53,10 @@ dist/fuheng get apps
 | `fuheng status app <名称> -t … -p … -e …` | 查看阶段、就绪副本、访问地址和说明 |
 | `fuheng delete -f <文件>` | 经计划删除对象，其下的工作负载随之清理；删除 Data 时保留数据 |
 | `fuheng credential set <名称> -t <租户>` | 从标准输入逐行录入凭证值（键=值） |
+| `fuheng agent create <名称> -t <租户>` | 给 AI 助手签发 Agent 身份，写出它专用的 kubeconfig |
+| `fuheng mcp --kubeconfig <文件>` | 以 Agent 身份运行 MCP 服务，供 Claude Code、DeepSeek 的 Harness 等接入 |
+| `fuheng console` | 打开本机审批页 |
+| `fuheng ca` | 导出平台根证书，开发环境的域名证书由它签发 |
 
 命令行不直接写对象：每次提交都由内核生成计划（变更、风险、审批方式、回滚方式），开发环境按策略自动放行，生产环境需人确认，批准绑定计划的哈希。对象按契约的规则放进命名空间 `f-<租户>-<项目>-<环境>`；生成计划时做严格字段校验，写错的字段名直接拒绝。
 
@@ -58,7 +64,7 @@ dist/fuheng get apps
 
 ```bash
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-for i in 1 2 3; do bash scripts/e2e-iteration$i.sh; done   # 端到端验收，需要测试集群
+bash scripts/e2e-all.sh "1 2 3 4"   # 端到端验收，需要测试集群
 ```
 
 ## 许可证

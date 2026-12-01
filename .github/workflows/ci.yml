@@ -54,6 +54,9 @@ jobs:
       - name: 迭代 3 端到端验收
         if: always()
         run: sudo env "PATH=$PATH" KUBECONFIG=/etc/rancher/k3s/k3s.yaml bash scripts/e2e-iteration3.sh
+      - name: 迭代 4 端到端验收
+        if: always()
+        run: sudo env "PATH=$PATH" KUBECONFIG=/etc/rancher/k3s/k3s.yaml bash scripts/e2e-iteration4.sh
 
   boundary:
     name: 开源边界检查

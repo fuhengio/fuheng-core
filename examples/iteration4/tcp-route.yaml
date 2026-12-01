@@ -1,0 +1,8 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 四层入口当前版本不支持：生成计划时就应被拒绝
+apiVersion: fuheng.dev/v0
+kind: Route
+metadata: { name: raw, tenant: demo, project: shop, env: dev }
+spec: { type: tcp, target: { app: site, port: http }, port: 9000 }

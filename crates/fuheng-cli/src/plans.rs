@@ -77,7 +77,13 @@ pub async fn submit(client: &Client, user: &str, req: Request, reason: Option<St
     let ns = tenant_namespace(&req.tenant);
     // 计划放在租户命名空间；第一次提交时建好它
     let nss: Api<Namespace> = Api::all(client.clone());
-    if nss.get_opt(&ns).await?.is_none() {
+    // Agent 无权查看命名空间；它本身就在租户命名空间里，所以无权查看时视为已存在
+    let exists = match nss.get_opt(&ns).await {
+        Ok(n) => n.is_some(),
+        Err(kube::Error::Api(s)) if s.code == 403 => true,
+        Err(e) => return Err(e.into()),
+    };
+    if !exists {
         let body = json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": ns, "labels": { labels::TENANT: req.tenant } } });
         nss.patch(&ns, &PatchParams::apply(fuheng_api::CLI_MANAGER), &Patch::Apply(&body))
             .await
@@ -150,25 +156,32 @@ fn state_zh(s: &str) -> &'static str {
 }
 
 pub fn print_plan(p: &Plan) {
+    print!("{}", format_plan(p));
+}
+
+/// 计划的文字说明，命令行、MCP 与审批页共用
+pub fn format_plan(p: &Plan) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
     let st = p.status.clone().unwrap_or_default();
-    println!("计划 {}（{}）", p.name_any(), state_zh(st.state()));
+    let _ = writeln!(o, "计划 {}（{}）", p.name_any(), state_zh(st.state()));
     if let Some(s) = &st.scope {
-        println!("  范围：租户 {}{}", s.tenant, s.env.as_ref().map(|e| format!("，环境 {e}")).unwrap_or_default());
+        let _ = writeln!(o, "  范围：租户 {}{}", s.tenant, s.env.as_ref().map(|e| format!("，环境 {e}")).unwrap_or_default());
     }
     if let Some(by) = &st.created_by {
-        println!("  提交者：{}", by.id);
+        let _ = writeln!(o, "  提交者：{}{}", by.id, by.on_behalf_of.as_ref().map(|u| format!("（代表 {u}）")).unwrap_or_default());
     }
     if let Some(r) = &st.rollback_of {
-        println!("  这是计划 {r} 的回滚计划");
+        let _ = writeln!(o, "  这是计划 {r} 的回滚计划");
     }
     if !st.changes.is_empty() {
-        println!("  变更：");
+        let _ = writeln!(o, "  变更：");
         for (c, s) in st.changes.iter().zip(&st.steps) {
-            println!("    {} [{}] {}（动作类别 {}）", s.id, step_zh(&s.status), c.summary, s.action_class);
+            let _ = writeln!(o, "    {} [{}] {}（动作类别 {}）", s.id, step_zh(&s.status), c.summary, s.action_class);
         }
     }
     if let Some(i) = &st.impact {
-        println!("  影响：{}", i.downtime);
+        let _ = writeln!(o, "  影响：{}", i.downtime);
     }
     if let Some(c) = &st.cost {
         let usage: Vec<String> = c
@@ -180,7 +193,8 @@ pub fn print_plan(p: &Plan) {
                 other => format!("{other} {:+}", u.quantity),
             })
             .collect();
-        println!("  资源：{}", if usage.is_empty() { "无变化".to_string() } else { usage.join("，") + "（按月持续占用，未计价）" });
+        let _ =
+            writeln!(o, "  资源：{}", if usage.is_empty() { "无变化".to_string() } else { usage.join("，") + "（按月持续占用，未计价）" });
     }
     if let Some(r) = &st.risk {
         let lvl = match r.level.as_str() {
@@ -188,10 +202,10 @@ pub fn print_plan(p: &Plan) {
             "mid" => "中",
             _ => "高",
         };
-        println!("  风险：{lvl}；累计分值 {}{}", r.cumulative_score, if r.escalated { "，已达阈值，升级为人确认" } else { "" });
+        let _ = writeln!(o, "  风险：{lvl}；累计分值 {}{}", r.cumulative_score, if r.escalated { "，已达阈值，升级为人确认" } else { "" });
     }
     if let Some(r) = &st.rollback {
-        println!("  回滚：{}", r.note.clone().unwrap_or_else(|| r.method.clone()));
+        let _ = writeln!(o, "  回滚：{}", r.note.clone().unwrap_or_else(|| r.method.clone()));
     }
     if let Some(a) = &st.approval {
         let mode = match a.mode.as_str() {
@@ -200,16 +214,21 @@ pub fn print_plan(p: &Plan) {
             _ => "自动",
         };
         match &a.approved_by {
-            Some(by) => println!("  审批：{mode}，已由 {}（{}）批准", by.id, by.kind),
-            None => println!("  审批：{mode}"),
+            Some(by) => {
+                let _ = writeln!(o, "  审批：{mode}，已由 {}（{}）批准", by.id, by.kind);
+            }
+            None => {
+                let _ = writeln!(o, "  审批：{mode}");
+            }
         }
     }
     if let Some(h) = &st.hash {
-        println!("  哈希：{h}");
+        let _ = writeln!(o, "  哈希：{h}");
     }
     if let Some(m) = &st.message {
-        println!("  说明：{m}");
+        let _ = writeln!(o, "  说明：{m}");
     }
+    o
 }
 
 fn step_zh(s: &str) -> &'static str {

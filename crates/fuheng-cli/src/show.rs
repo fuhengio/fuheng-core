@@ -52,6 +52,18 @@ pub fn summarize(obj: &DynamicObject) -> Summary {
             details.push(("能力包".into(), p));
         }
         addr
+    } else if let Some(url) = st.get("url").and_then(Value::as_str) {
+        if let Some(b) = st.get("backend") {
+            details.push(("转发到".into(), format!("{}:{}", b["service"].as_str().unwrap_or(""), b["port"].as_i64().unwrap_or(0))));
+        }
+        if let Some(t) = st.get("tls").filter(|t| t.get("issuer").is_some()) {
+            details.push((
+                "证书".into(),
+                format!("{}，到期 {}", t["issuer"].as_str().unwrap_or(""), t["notAfter"].as_str().unwrap_or("未知")),
+            ));
+        }
+        details.push(("访问地址".into(), url.to_string()));
+        url.to_string()
     } else if let Some(v) = st.get("version").and_then(Value::as_i64) {
         let keys: Vec<&str> = st.get("keys").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         details.push(("版本".into(), v.to_string()));
@@ -140,7 +152,7 @@ pub async fn wait_refs(client: &Client, refs: &[(&'static KindInfo, String, Stri
     let mut last: BTreeMap<String, String> = BTreeMap::new();
     let mut ok = true;
     for (k, ns, n) in refs {
-        if !matches!(k.kind, "App" | "Data" | "Credential") {
+        if !matches!(k.kind, "App" | "Data" | "Credential" | "Route") {
             println!("{} {n}：内核尚未协调此类对象，跳过等待", k.kind);
             continue;
         }

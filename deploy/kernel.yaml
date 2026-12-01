@@ -29,18 +29,28 @@ rules:
     resources: [plans]
     verbs: [get, list, watch, create]
   - apiGroups: [fuheng.dev]
-    resources: [apps/status, data/status, credentials/status, plans/status]
+    resources: [apps/status, data/status, credentials/status, plans/status, routes/status]
     verbs: [get, patch, update]
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, list, watch, create, patch, update]
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [fuheng-providers]
+    resourceNames: [fuheng-providers, fuheng-config]
     verbs: [get]
   - apiGroups: [""]
     resources: [namespaces]
     verbs: [get, list, create, patch]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    verbs: [get]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [get, create, patch, update]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: [fuheng-agent]
+    verbs: [bind]
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [get, list, watch, create, patch, update, delete]
@@ -50,6 +60,23 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch]
+---
+# Agent（接入的 AI 助手）的角色：只在本租户的命名空间里由 RoleBinding 授予。
+# 能查看对象与计划、提交计划、读 Pod 状态、日志和事件；不能直接写对象（准入策略另有限制），不能读 Secret
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fuheng-agent
+rules:
+  - apiGroups: [fuheng.dev]
+    resources: [apps, data, jobs, routes, models, policies, agents, credentials]
+    verbs: [get, list, watch]
+  - apiGroups: [fuheng.dev]
+    resources: [plans]
+    verbs: [get, list, watch, create]
+  - apiGroups: [""]
+    resources: [pods, pods/log, events]
+    verbs: [get, list]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

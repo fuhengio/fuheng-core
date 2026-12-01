@@ -3,8 +3,11 @@
 
 //! 符衡命令行。连接当前 kubeconfig 指向的集群（与 kubectl 相同的查找顺序）。
 
+mod agent;
+mod console;
 mod credential;
 mod install;
+mod mcp;
 mod plans;
 mod show;
 
@@ -80,6 +83,24 @@ enum Cmd {
         #[command(subcommand)]
         action: PlanCmd,
     },
+    /// Agent：给接入的 AI 助手签发身份
+    Agent {
+        #[command(subcommand)]
+        action: AgentCmd,
+    },
+    /// 以 Agent 身份运行 MCP 服务（标准输入输出），供 Claude Code、DeepSeek 的 Harness 等接入
+    Mcp {
+        /// Agent 的 kubeconfig（由 fuheng agent create 生成）；省略时用当前 kubeconfig
+        #[arg(long)]
+        kubeconfig: Option<PathBuf>,
+    },
+    /// 导出平台根证书（PEM）：开发环境的域名证书由它签发，浏览器或 curl 信任它之后即可访问
+    Ca,
+    /// 打开本机的审批页
+    Console {
+        #[arg(long, default_value_t = 7788)]
+        port: u16,
+    },
     /// 凭证：录入值
     Credential {
         #[command(subcommand)]
@@ -93,6 +114,12 @@ enum Cmd {
         /// PostgreSQL 参考能力包的镜像
         #[arg(long, default_value = install::DEFAULT_PG_IMAGE)]
         pg_image: String,
+        /// 入口网关的镜像
+        #[arg(long, default_value = install::DEFAULT_GATEWAY_IMAGE)]
+        gateway_image: String,
+        /// 平台分配子域名用的基础域名，如 apps.example.com
+        #[arg(long, default_value = "fuheng.local")]
+        base_domain: String,
         /// 不安装参考能力包
         #[arg(long)]
         no_packages: bool,
@@ -150,6 +177,22 @@ enum PlanCmd {
         id: String,
         #[arg(long, default_value_t = 600)]
         timeout: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// 签发 Agent 身份，写出只给 AI 助手用的 kubeconfig
+    Create {
+        name: String,
+        #[arg(short = 't', long)]
+        tenant: String,
+        /// 有效期（小时）
+        #[arg(long, default_value_t = 8)]
+        hours: i64,
+        /// 写到哪个文件
+        #[arg(short = 'o', long, default_value = "fuheng-agent.kubeconfig")]
+        output: PathBuf,
     },
 }
 
@@ -413,14 +456,47 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Agent { action: AgentCmd::Create { name, tenant, hours, output } } => {
+            let client = client().await?;
+            agent::create(&client, &name, &tenant, hours, &output).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Mcp { kubeconfig } => {
+            let client = match kubeconfig {
+                Some(path) => {
+                    let kc = kube::config::Kubeconfig::read_from(&path).with_context(|| format!("读取 {}", path.display()))?;
+                    let cfg = kube::Config::from_custom_kubeconfig(kc, &kube::config::KubeConfigOptions::default()).await?;
+                    Client::try_from(cfg)?
+                }
+                None => client().await?,
+            };
+            mcp::serve(client).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Ca => {
+            let client = client().await?;
+            let s = Api::<k8s_openapi::api::core::v1::Secret>::namespaced(client, "fuheng-system")
+                .get_opt("fuheng-ca")
+                .await?
+                .ok_or_else(|| anyhow!("平台根证书还没有生成：第一个启用 TLS 的入口就绪后才会生成"))?;
+            let crt = s.data.and_then(|d| d.get("tls.crt").map(|b| String::from_utf8_lossy(&b.0).to_string())).unwrap_or_default();
+            print!("{crt}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Console { port } => {
+            let client = client().await?;
+            console::serve(client, port).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Credential { action: CredentialCmd::Set { name, tenant } } => {
             let client = client().await?;
             credential::set(&client, &name, &tenant).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Install { image, pg_image, no_packages, crds_only } => {
+        Cmd::Install { image, pg_image, gateway_image, base_domain, no_packages, crds_only } => {
             let client = client().await?;
-            install::install(&client, &install::Images { kernel: image, pg: pg_image }, crds_only, no_packages).await?;
+            let images = install::Images { kernel: image, pg: pg_image, gateway: gateway_image, base_domain };
+            install::install(&client, &images, crds_only, no_packages).await?;
             Ok(ExitCode::SUCCESS)
         }
     }

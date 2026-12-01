@@ -55,5 +55,8 @@ mapping:
       postgres:
         keys: [HOST, PORT, DATABASE, USERNAME, PASSWORD, URL]
         url: "postgresql://{USERNAME}:{PASSWORD}@{HOST}:{PORT}/{DATABASE}"
+  # Route 没写 host 时由平台分配子域名；base_domain 是部署参数（如 fuheng.local 或客户的域名）。
+  # 各段之间用"-"和"."连接，整体不超过 253 个字符，每段不超过 63 个字符
+  route_host: "{name}-{project}-{env}.{tenant}.{base_domain}"
   # 写入 K8s 时一律使用严格字段校验（M0 S3：默认校验会静默删除未声明的字段）
   field_validation: Strict

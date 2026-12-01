@@ -19,11 +19,14 @@ use fuheng_api::{
     kinds, labels,
     naming::{project_namespace, tenant_namespace},
     plan::{
-        Actor, Approval, DeleteRef, FROZEN_ANNOTATION, PLAN_STEP_ANNOTATION, Plan, PlanSpec, PlanStatus, ROLLBACK_OF_LABEL, is_final,
-        new_plan_id,
+        AGENT_ROLE, Actor, Approval, DeleteRef, FROZEN_ANNOTATION, ON_BEHALF_OF_ANNOTATION, PLAN_STEP_ANNOTATION, Plan, PlanSpec,
+        PlanStatus, ROLLBACK_OF_LABEL, is_final, new_plan_id,
     },
 };
-use k8s_openapi::api::core::v1::Namespace;
+use k8s_openapi::api::{
+    core::v1::{Namespace, ServiceAccount},
+    rbac::v1::{RoleBinding, RoleRef, Subject},
+};
 use kube::{
     Client, ResourceExt,
     api::{
@@ -223,6 +226,13 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
                     }
                 }
             }
+            "Route" => {
+                if let Ok(r) = serde_json::from_value::<fuheng_api::Route>(dry.clone())
+                    && let Err(m) = crate::route::check_supported(&r)
+                {
+                    unsupported.push(format!("{}：{m}", t.display()));
+                }
+            }
             _ => {}
         }
         let previous = current.map(|c| serde_json::to_value(c).unwrap_or_default());
@@ -307,7 +317,7 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
         id: id.clone(),
         tenant: tenant.clone(),
         env: envs.into_iter().next(),
-        created_by: Actor { kind: actor_kind.into(), id: requested.clone() },
+        created_by: Actor { kind: actor_kind.into(), id: requested.clone(), on_behalf_of: on_behalf_of(client, requested).await? },
         now: rfc3339(now),
         expires_at: rfc3339(now + PLAN_TTL_SECS),
         rules,
@@ -321,6 +331,37 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
     info!(plan = %id, status = st.state(), steps = st.steps.len(), "计划已生成");
     save(ctx, plan, st).await?;
     Ok(Action::requeue(Duration::from_millis(300)))
+}
+
+/// Agent 代表的用户：取自其服务账号上的注解（由 fuheng agent create 写入）
+async fn on_behalf_of(client: &Client, user: &str) -> Result<Option<String>, Error> {
+    let Some(rest) = user.strip_prefix("system:serviceaccount:") else { return Ok(None) };
+    let Some((ns, name)) = rest.split_once(':') else { return Ok(None) };
+    let sa = Api::<ServiceAccount>::namespaced(client.clone(), ns).get_opt(name).await?;
+    Ok(sa.and_then(|s| s.annotations().get(ON_BEHALF_OF_ANNOTATION).cloned()))
+}
+
+/// 让租户的 Agent（租户命名空间里的服务账号）在该命名空间里能查看对象、读日志
+pub async fn grant_agents(client: &Client, ns: &str, tenant: &str) -> Result<(), Error> {
+    let rb = RoleBinding {
+        metadata: ObjectMeta {
+            name: Some(AGENT_ROLE.into()),
+            namespace: Some(ns.into()),
+            labels: Some(BTreeMap::from([(labels::MANAGED_BY.into(), KERNEL_MANAGER.into())])),
+            ..Default::default()
+        },
+        role_ref: RoleRef { api_group: Some("rbac.authorization.k8s.io".into()), kind: "ClusterRole".into(), name: AGENT_ROLE.into() },
+        subjects: Some(vec![Subject {
+            kind: "Group".into(),
+            name: format!("system:serviceaccounts:{}", tenant_namespace(tenant)),
+            api_group: Some("rbac.authorization.k8s.io".into()),
+            ..Default::default()
+        }]),
+    };
+    Api::<RoleBinding>::namespaced(client.clone(), ns)
+        .patch(AGENT_ROLE, &PatchParams::apply(KERNEL_MANAGER).force(), &Patch::Apply(&rb))
+        .await?;
+    Ok(())
 }
 
 /// 租户里 approval 类型 Policy 的规则
@@ -385,7 +426,7 @@ async fn decide(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Er
         let mode = st.approval.as_ref().map(|a| a.mode.clone()).unwrap_or_else(|| "human".into());
         st.approval = Some(Approval {
             mode,
-            approved_by: Some(Actor { kind: "human".into(), id: d.by.clone() }),
+            approved_by: Some(Actor { kind: "human".into(), id: d.by.clone(), on_behalf_of: None }),
             approved_at: Some(rfc3339(unix_now())),
             approved_hash: Some(d.hash),
         });
@@ -472,6 +513,9 @@ async fn start(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Err
             };
             nss.patch(&t.namespace, &PatchParams::apply(KERNEL_MANAGER), &Patch::Apply(&ns)).await?;
         }
+        if let Some(scope) = &st.scope {
+            grant_agents(client, &t.namespace, &scope.tenant).await?;
+        }
     }
     st.status = Some("executing".into());
     st.message = None;
@@ -505,7 +549,7 @@ async fn post_check(client: &Client, st: &PlanStatus, s: &fuheng_api::plan::Step
     let message = status["message"].as_str().unwrap_or("").to_string();
     Ok(match (kind.kind, phase) {
         // 内核尚未协调的种类，写入即完成
-        (k, _) if !matches!(k, "App" | "Data" | "Credential") => Ok(true),
+        (k, _) if !matches!(k, "App" | "Data" | "Credential" | "Route") => Ok(true),
         (_, _) if !fresh => Ok(false),
         (_, "Running") => Ok(true),
         // 录入型凭证在等人录入值，对象本身已就位
