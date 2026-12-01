@@ -40,6 +40,11 @@ where
     K::DynamicType: Default,
 {
     let kind = K::kind(&K::DynamicType::default()).to_string();
+    // 命名空间正在删除时写入会被拒绝，属正常，不告警
+    if err.to_string().contains("being terminated") {
+        tracing::debug!(object = %obj.name_any(), "命名空间正在删除，跳过");
+        return Action::requeue(Duration::from_secs(5));
+    }
     warn!(object = %format!("{kind} {}/{}", obj.namespace().unwrap_or_default(), obj.name_any()), error = %err, "协调失败，稍后重试");
     Action::requeue(Duration::from_secs(5))
 }

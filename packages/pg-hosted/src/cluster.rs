@@ -153,6 +153,9 @@ pub async fn ensure(client: &Client, c: &ClusterSpec) -> Result<String, OpError>
                             EnvVar { name: "PGDATA".into(), value: Some("/var/lib/postgresql/data/pgdata".into()), ..Default::default() },
                         ]),
                         ports: Some(vec![ContainerPort { name: Some("postgres".into()), container_port: PORT, ..Default::default() }]),
+                        // 首次启动要初始化数据目录，慢盘上可能超过一分钟：启动探针最多等 5 分钟，
+                        // 通过之后存活探针才接手，否则初始化中途会被误杀并反复重来
+                        startup_probe: Some(Probe { period_seconds: Some(5), failure_threshold: Some(60), ..probe.clone() }),
                         readiness_probe: Some(probe.clone()),
                         liveness_probe: Some(Probe { period_seconds: Some(10), failure_threshold: Some(6), ..probe }),
                         resources: Some(ResourceRequirements {
