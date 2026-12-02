@@ -113,8 +113,11 @@ fn resources(app: &App) -> Option<ResourceRequirements> {
     let mut requests = BTreeMap::new();
     let mut limits = BTreeMap::new();
     if let Some(cpu) = &r.cpu {
-        // CPU 只设请求不设上限，避免限流造成的延迟抖动；租户总量由配额约束
         requests.insert("cpu".to_string(), Quantity(cpu.clone()));
+        // 单个容器最多用 1 核（请求超过 1 核时以请求为准），一个容器压不满整台小机器（H5）；
+        // 上限放宽到 1 核，正常负载碰不到，避免限流带来的延迟抖动
+        let m = crate::quota::millicores(cpu).unwrap_or(0).max(crate::quota::DEFAULT_CPU_LIMIT_M);
+        limits.insert("cpu".to_string(), Quantity(format!("{m}m")));
     }
     if let Some(mem) = &r.memory {
         requests.insert("memory".to_string(), Quantity(mem.clone()));
@@ -302,7 +305,7 @@ gracefulShutdown: 20s
         assert_eq!(c.startup_probe.as_ref().unwrap().failure_threshold, Some(12));
         assert_eq!(c.readiness_probe.as_ref().unwrap().http_get.as_ref().unwrap().path.as_deref(), Some("/"));
         let res = c.resources.as_ref().unwrap();
-        assert!(res.limits.as_ref().unwrap().get("cpu").is_none(), "CPU 不设上限");
+        assert_eq!(res.limits.as_ref().unwrap()["cpu"].0, "1000m", "CPU 上限至少 1 核");
         assert_eq!(res.limits.as_ref().unwrap()["memory"].0, "64Mi");
         let tl = pod_labels(&d);
         assert_eq!(tl.get(labels::TENANT).map(String::as_str), Some("acme"));

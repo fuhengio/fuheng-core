@@ -21,7 +21,7 @@ hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
 k8s-openapi.workspace = true
 kube.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

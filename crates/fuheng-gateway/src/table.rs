@@ -50,6 +50,8 @@ pub struct Entry {
     /// 证书 Secret：(命名空间, 名称)
     pub tls_secret: Option<(String, String)>,
     pub limiter: Option<Arc<Limiter>>,
+    /// 所属租户，用于按租户分配网关的并发
+    pub tenant: String,
 }
 
 impl Entry {
@@ -95,6 +97,7 @@ impl Table {
                     .unwrap_or_else(|| Arc::new(Limiter::new(rps)))
             });
             let tls = st.tls.as_ref().and_then(|t| t.secret.clone()).map(|s| (ns.clone(), s));
+            let tenant = r.metadata.labels.as_ref().and_then(|l| l.get(fuheng_api::labels::TENANT).cloned()).unwrap_or_else(|| ns.clone());
             by_host.entry(host.to_ascii_lowercase()).or_default().push(Entry {
                 route: key,
                 paths: http.paths,
@@ -102,6 +105,7 @@ impl Table {
                 tls: tls.is_some(),
                 tls_secret: tls,
                 limiter,
+                tenant,
             });
         }
         Table { by_host }
@@ -121,7 +125,7 @@ mod tests {
     fn route(name: &str, host: &str, paths: Vec<&str>, phase: &str, rps: Option<u32>) -> Route {
         serde_json::from_value(json!({
             "apiVersion": "fuheng.dev/v0", "kind": "Route",
-            "metadata": { "name": name, "namespace": "f-acme-shop-dev" },
+            "metadata": { "name": name, "namespace": "f-acme-shop-dev", "labels": { "fuheng.dev/tenant": "acme" } },
             "spec": { "type": "http", "target": { "app": name, "port": "http" },
                       "http": { "paths": paths, "rateLimit": rps.map(|r| json!({ "requestsPerSecond": r })) } },
             "status": { "phase": phase, "host": host, "backend": { "service": format!("{name}.f-acme-shop-dev.svc"), "port": 80 },
@@ -143,6 +147,7 @@ mod tests {
         assert_eq!(t.lookup("a.local", "/api/orders").unwrap().route, "f-acme-shop-dev/api");
         assert_eq!(t.lookup("a.local", "/apix").unwrap().route, "f-acme-shop-dev/web", "前缀要按路径段匹配");
         assert_eq!(t.lookup("a.local", "/").unwrap().backend, "web.f-acme-shop-dev.svc:80");
+        assert_eq!(t.lookup("a.local", "/").unwrap().tenant, "acme");
         assert!(t.lookup("b.local", "/").is_none(), "未就绪的入口不转发");
         assert!(t.lookup("c.local", "/").is_none());
     }

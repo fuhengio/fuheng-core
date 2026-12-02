@@ -6,7 +6,7 @@
 //! - 网络：入站默认拒绝。项目命名空间只放行本命名空间、平台命名空间（入口网关、能力提供者）；
 //!   租户命名空间（放共用数据集群）放行本租户的全部命名空间。跨项目、跨租户的访问由
 //!   network 类型的 Policy 声明，跨租户的要双方各自声明同一条规则才生效。
-//! - 默认资源：LimitRange 给没写资源的容器补上请求和内存上限，与计划时的配额估算同一口径。
+//! - 默认资源：LimitRange 给没写资源的容器补上请求、内存上限和 CPU 上限（1 核），与计划时的配额估算同一口径。
 //! - 配额：quota 类型 Policy 的上限落成每个命名空间的 ResourceQuota，作为计划之外的兜底。
 //!   租户合计由计划阶段核对（见 quota.rs）。
 
@@ -196,7 +196,10 @@ pub fn limit_range(ns: &str) -> LimitRange {
             limits: vec![LimitRangeItem {
                 type_: "Container".into(),
                 default_request: Some(BTreeMap::from([("cpu".into(), q(quota::DEFAULT_CPU)), ("memory".into(), q(quota::DEFAULT_MEMORY))])),
-                default: Some(BTreeMap::from([("memory".into(), q(quota::DEFAULT_MEMORY_LIMIT))])),
+                default: Some(BTreeMap::from([
+                    ("cpu".into(), Quantity(format!("{}m", quota::DEFAULT_CPU_LIMIT_M))),
+                    ("memory".into(), q(quota::DEFAULT_MEMORY_LIMIT)),
+                ])),
                 ..Default::default()
             }],
         }),

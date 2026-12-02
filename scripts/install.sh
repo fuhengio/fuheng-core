@@ -14,6 +14,7 @@
 #   K3S_VERSION        k3s 版本，默认与开发、CI 一致
 #   INSTALL_K3S_MIRROR 设为 cn 时从国内镜像站下载 k3s
 #   SKIP_PREPULL=1     不预拉数据库与缓存镜像（离线环境自行导入）
+#   FUHENG_ALLOW_CGROUP_V1=1  允许在 cgroup v1 上运行（只用于开发环境，如 WSL）
 set -euo pipefail
 
 K3S_VERSION="${K3S_VERSION:-v1.37.2+k3s1}"
@@ -66,13 +67,45 @@ tar -xzf "$BUNDLE" -C "$WORK"
 say "安装包：$(cat "$WORK/VERSION" 2>/dev/null || echo 未知版本)"
 
 # ---------- 2. 安装 k3s ----------
+# cgroup v1 已被上游废弃，k3s 的 kubelet 默认拒绝运行（M0 S1）：先检查，给出切换方法
+if [ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" != cgroup2fs ]; then
+  if [ "${FUHENG_ALLOW_CGROUP_V1:-}" = 1 ]; then
+    echo "提示：系统使用 cgroup v1，按 FUHENG_ALLOW_CGROUP_V1=1 继续（只用于开发环境）"
+  else
+    die "系统使用 cgroup v1，不受支持。请切换到 cgroup v2：在内核启动参数里加 systemd.unified_cgroup_hierarchy=1 后重启（Ubuntu 22.04 起默认就是 v2）"
+  fi
+fi
+# 符衡的 k3s 设置写在单独的配置片段里，不改动已有的 /etc/rancher/k3s/config.yaml。
+# 给系统和平台（k3s 自身）预留资源：业务压满时 k3s、sshd 等不被挤占（H5），按档位取值
+if [ "$TIER" = 微型 ]; then SYS_RES="cpu=100m,memory=256Mi"; KUBE_RES="cpu=200m,memory=512Mi"
+else SYS_RES="cpu=200m,memory=512Mi"; KUBE_RES="cpu=400m,memory=1Gi"; fi
+mkdir -p /etc/rancher/k3s/config.yaml.d
+DROPIN=/etc/rancher/k3s/config.yaml.d/50-fuheng.yaml
+CONF=$(cat <<YAML
+# 由符衡安装脚本生成（档位：$TIER）。不要手工修改，重新运行安装脚本会覆盖
+write-kubeconfig-mode: "644"
+disable+: [traefik]
+kubelet-arg+:
+  - "system-reserved=$SYS_RES"
+  - "kube-reserved=$KUBE_RES"
+  - "eviction-hard=memory.available<100Mi,nodefs.available<5%"
+YAML
+)
+if [ "${FUHENG_ALLOW_CGROUP_V1:-}" = 1 ]; then CONF="$CONF
+  - \"fail-cgroupv1=false\""; fi
+CONF_CHANGED=0
+if [ "$(cat "$DROPIN" 2>/dev/null)" != "$CONF" ]; then
+  echo "$CONF" > "$DROPIN"; CONF_CHANGED=1
+fi
+say "节点预留：系统 $SYS_RES，平台 $KUBE_RES（$DROPIN）"
 if command -v k3s >/dev/null && k3s --version | grep -q "${K3S_VERSION%%+*}"; then
-  say "k3s ${K3S_VERSION} 已安装，跳过"
+  say "k3s ${K3S_VERSION} 已安装"
+  if [ "$CONF_CHANGED" = 1 ]; then systemctl restart k3s; say "k3s 配置有变化，已重启"; fi
 else
   say "安装 k3s ${K3S_VERSION}"
   URL=https://get.k3s.io
   [ "${INSTALL_K3S_MIRROR:-}" = cn ] && URL=https://rancher-mirror.rancher.cn/k3s/k3s-install.sh
-  curl -sfL "$URL" | INSTALL_K3S_VERSION="$K3S_VERSION" sh -s - --write-kubeconfig-mode 644 --disable traefik >/dev/null
+  curl -sfL "$URL" | INSTALL_K3S_VERSION="$K3S_VERSION" sh -s - >/dev/null
 fi
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 # 节点注册之前 kubectl wait 会因"找不到资源"立即失败，先等节点出现

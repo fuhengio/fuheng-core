@@ -18,6 +18,8 @@ pub const DEFAULT_CPU: &str = "100m";
 pub const DEFAULT_MEMORY: &str = "128Mi";
 /// 默认的内存上限：没写资源的容器最多用到这么多
 pub const DEFAULT_MEMORY_LIMIT: &str = "256Mi";
+/// 容器的 CPU 上限（千分之一核）：请求不到 1 核的容器最多用 1 核，一个容器压不满整台小机器
+pub const DEFAULT_CPU_LIMIT_M: i64 = 1000;
 /// 数据实例的默认规格（参考能力包的默认值取同样的数）
 pub const DATA_DEFAULT_CPU: &str = "50m";
 pub const DATA_DEFAULT_MEMORY: &str = "256Mi";

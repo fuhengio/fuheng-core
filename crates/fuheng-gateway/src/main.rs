@@ -65,6 +65,38 @@ struct State {
     table: RwLock<Arc<Table>>,
     certs: Arc<Certs>,
     client: HttpClient<HttpConnector, Incoming>,
+    fair: Fair,
+}
+
+/// 按租户分配网关的并发（H5）：每个租户同时转发的请求有上限，超出的排队等待，
+/// 等太久返回 503。排队时这条连接上不再读新的请求，被压的租户的 TLS 解密等开销也随之受限，
+/// 一个租户压满网关时，别的租户仍有自己的份额
+struct Fair {
+    per_tenant: usize,
+    wait: Duration,
+    slots: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+}
+
+impl Fair {
+    fn from_env() -> Fair {
+        let num = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        Fair {
+            per_tenant: num("TENANT_MAX_INFLIGHT", 16) as usize,
+            wait: Duration::from_millis(num("TENANT_QUEUE_WAIT_MS", 10_000)),
+            slots: Default::default(),
+        }
+    }
+
+    async fn enter(&self, tenant: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let sem = self
+            .slots
+            .lock()
+            .expect("租户并发表")
+            .entry(tenant.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(self.per_tenant)))
+            .clone();
+        tokio::time::timeout(self.wait, sem.acquire_owned()).await.ok()?.ok()
+    }
 }
 
 fn text(status: StatusCode, msg: &str) -> Response<Body> {
@@ -105,6 +137,10 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>, https: bool, peer
     if entry.limiter.as_ref().is_some_and(|l| !l.allow()) {
         return Ok(text(StatusCode::TOO_MANY_REQUESTS, "请求过于频繁，请稍后再试\n"));
     }
+    // 拿到本租户的并发份额才转发；持有到后端返回响应头为止
+    let Some(_slot) = state.fair.enter(&entry.tenant).await else {
+        return Ok(text(StatusCode::SERVICE_UNAVAILABLE, "该应用当前请求过多，请稍后再试\n"));
+    };
     let Ok(uri) = format!("http://{}{path_q}", entry.backend).parse() else {
         return Ok(text(StatusCode::BAD_REQUEST, "请求地址不合法\n"));
     };
@@ -221,6 +257,7 @@ async fn main() -> Result<()> {
         table: RwLock::new(Arc::new(Table::default())),
         certs: certs.clone(),
         client: HttpClient::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build_http(),
+        fair: Fair::from_env(),
     });
     let mut cfg = ServerConfig::builder().with_no_client_auth().with_cert_resolver(certs);
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
