@@ -67,8 +67,12 @@ where
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // kube 客户端对每个 5xx 应答都另打一条不带上下文的 ERROR；调用方已经处理并带上下文报告，关掉这一条
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,kube=warn".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,kube=warn,kube_client::client::builder=off".into()),
+        )
         .with_target(false)
         .init();
 

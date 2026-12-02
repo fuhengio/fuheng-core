@@ -14,8 +14,8 @@ use k8s_openapi::{
         apps::v1::{StatefulSet, StatefulSetSpec},
         core::v1::{
             Container, ContainerPort, EnvVar, EnvVarSource, ExecAction, Namespace, PersistentVolumeClaim, PersistentVolumeClaimSpec,
-            PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretKeySelector, Service, ServicePort, ServiceSpec,
-            VolumeMount, VolumeResourceRequirements,
+            PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretKeySelector, Service, ServicePort,
+            ServiceSpec, VolumeMount, VolumeResourceRequirements,
         },
     },
     apimachinery::pkg::{
@@ -35,6 +35,10 @@ pub const IMAGE: &str = "docker.io/library/postgres:17-alpine";
 
 pub fn image() -> String {
     std::env::var("PG_IMAGE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| IMAGE.to_string())
+}
+/// 镜像里 postgres 用户的 uid（官方 alpine 镜像为 70，Debian 镜像为 999）；换镜像时用 PG_UID 指定
+pub fn run_as_uid() -> i64 {
+    std::env::var("PG_UID").ok().and_then(|s| s.parse().ok()).unwrap_or(70)
 }
 pub const ENGINE_VERSION: &str = "17";
 pub const PORT: i32 = 5432;
@@ -132,6 +136,15 @@ pub async fn ensure(client: &Client, c: &ClusterSpec) -> Result<String, OpError>
                     automount_service_account_token: Some(false),
                     enable_service_links: Some(false),
                     termination_grace_period_seconds: Some(30),
+                    // 直接以 postgres 用户运行：入口脚本就不再用 gosu 切换用户
+                    // （gosu 在 Linux 7.0 内核上会卡死空转，PostgreSQL 根本起不来），也少一个以 root 运行的容器
+                    security_context: Some(PodSecurityContext {
+                        run_as_user: Some(run_as_uid()),
+                        run_as_group: Some(run_as_uid()),
+                        run_as_non_root: Some(true),
+                        fs_group: Some(run_as_uid()),
+                        ..Default::default()
+                    }),
                     containers: vec![Container {
                         name: "postgres".into(),
                         image: Some(image()),

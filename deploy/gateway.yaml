@@ -82,7 +82,7 @@ spec:
             periodSeconds: 5
           env:
             - name: RUST_LOG
-              value: info,kube=warn
+              value: info,kube=warn,kube_client::client::builder=off
           resources:
             requests:
               cpu: 10m
