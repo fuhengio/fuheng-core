@@ -105,7 +105,15 @@ else
   say "安装 k3s ${K3S_VERSION}"
   URL=https://get.k3s.io
   [ "${INSTALL_K3S_MIRROR:-}" = cn ] && URL=https://rancher-mirror.rancher.cn/k3s/k3s-install.sh
-  curl -sfL "$URL" | INSTALL_K3S_VERSION="$K3S_VERSION" sh -s - >/dev/null
+  # 先下载到文件、确认完整再执行：网络不稳时直接管道给 sh 会执行半截脚本（云上测量时遇到过）
+  for attempt in 1 2 3; do
+    if curl -sfL --retry 3 --max-time 120 "$URL" -o "$WORK/k3s-install.sh" && sh -n "$WORK/k3s-install.sh" 2>/dev/null        && [ "$(grep -v '^[[:space:]]*$' "$WORK/k3s-install.sh" | tail -1)" = "}" ]; then
+      break
+    fi
+    [ "$attempt" = 3 ] && die "下载 k3s 安装脚本失败（$URL），请检查网络；国内可设 INSTALL_K3S_MIRROR=cn"
+    say "k3s 安装脚本下载不完整，第 $attempt 次重试"; sleep 5
+  done
+  INSTALL_K3S_VERSION="$K3S_VERSION" sh "$WORK/k3s-install.sh" >/dev/null || die "k3s 安装失败：journalctl -u k3s 查看原因"
 fi
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 # 节点注册之前 kubectl wait 会因"找不到资源"立即失败，先等节点出现
