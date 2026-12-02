@@ -20,7 +20,7 @@ use std::{
 use anyhow::Result;
 use bytes::Bytes;
 use fuheng_api::Route;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{
     Request, Response, StatusCode,
@@ -35,7 +35,7 @@ use hyper_util::{
 use k8s_openapi::api::core::v1::Secret;
 use kube::{
     Api, Client,
-    runtime::{WatchStreamExt, reflector, watcher},
+    runtime::{reflector, watcher},
 };
 use rustls::{
     ServerConfig,
@@ -176,17 +176,35 @@ fn certified(secret: &Secret) -> Option<Arc<CertifiedKey>> {
     Some(Arc::new(CertifiedKey::new(certs, signing)))
 }
 
-/// Route 有变化时重建转发表，并按需加载证书
+/// 监听的事件是否意味着本地缓存已是完整、最新的 Route 列表
+///
+/// 初次列出（以及断线重连后的重新列出）期间，对象先进缓冲，收到 InitDone 才一起写进缓存；
+/// 只在带对象的事件上重建会错过 InitDone，网关重启后转发表一直是空的（2026-12-02 云上测量时发现）
+fn store_settled(ev: &watcher::Event<Route>) -> bool {
+    matches!(ev, watcher::Event::InitDone | watcher::Event::Apply(_) | watcher::Event::Delete(_))
+}
+
+/// Route 有变化时重建转发表，并按需加载证书；另外每分钟核对一次，证书续签后也能换上
 async fn sync(client: Client, state: Arc<State>) {
     let (reader, writer) = reflector::store::<Route>();
-    let stream = reflector(writer, watcher(Api::<Route>::all(client.clone()), watcher::Config::default())).touched_objects();
+    let stream = reflector(writer, watcher(Api::<Route>::all(client.clone()), watcher::Config::default()));
     let mut stream = std::pin::pin!(stream);
+    let mut resync = tokio::time::interval(Duration::from_secs(60));
     let mut loaded: HashMap<(String, String), String> = HashMap::new(); // Secret → resourceVersion
-    while let Some(ev) = stream.next().await {
-        if let Err(e) = ev {
-            warn!(error = %e, "监听 Route 出错，稍后重试");
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
+    loop {
+        tokio::select! {
+            ev = stream.next() => match ev {
+                None => break,
+                Some(Err(e)) => {
+                    warn!(error = %e, "监听 Route 出错，稍后重试");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                Some(Ok(ev)) if !store_settled(&ev) => continue,
+                Some(Ok(_)) => {}
+            },
+            // 缓存还没完成初次列出时不重建，免得用空表覆盖
+            _ = resync.tick() => if reader.wait_until_ready().now_or_never().is_none() { continue },
         }
         let routes: Vec<Route> = reader.state().iter().map(|r| (**r).clone()).collect();
         let old = state.table.read().expect("转发表").clone();
@@ -263,4 +281,23 @@ async fn main() -> Result<()> {
         _ = tokio::signal::ctrl_c() => info!("入口网关退出"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuilds_after_initial_list_and_on_changes() {
+        let r: Route = serde_json::from_value(serde_json::json!({
+            "apiVersion": "fuheng.dev/v0", "kind": "Route", "metadata": { "name": "web", "namespace": "ns" },
+            "spec": { "type": "http", "target": { "app": "web", "port": "http" } }
+        }))
+        .unwrap();
+        assert!(store_settled(&watcher::Event::InitDone), "初次列出完成后必须重建（重启后转发表不能是空的）");
+        assert!(store_settled(&watcher::Event::Apply(r.clone())));
+        assert!(store_settled(&watcher::Event::Delete(r.clone())));
+        assert!(!store_settled(&watcher::Event::InitApply(r)), "列出过程中缓存还不完整");
+        assert!(!store_settled(&watcher::Event::Init));
+    }
 }

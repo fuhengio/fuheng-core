@@ -70,6 +70,11 @@ check "未知域名返回 404 和说明" "curl_gw nope.fuheng.local http | grep 
 mcp apply "{\"descriptions_file\":\"$EX/internal-http.yaml\"}" >/dev/null
 for i in $(seq 1 30); do [ "$(curl_gw site.intranet.demo http -o /dev/null -w '%{http_code}')" = 200 ] && break; sleep 1; done
 check "tls.mode 为 none 的内网入口：HTTP 直接转发，不重定向" "[ \"\$(curl_gw site.intranet.demo http -o /dev/null -w '%{http_code}')\" = 200 ]"
+# 已有入口时重启网关：转发表和证书要从初次列出里重建（曾因漏掉 InitDone 而全部不通）
+kubectl -n fuheng-system rollout restart deploy/fuheng-gateway >/dev/null
+kubectl -n fuheng-system rollout status deploy/fuheng-gateway --timeout=120s >/dev/null
+for i in $(seq 1 20); do [ "$(curl_gw $H https -o /dev/null -w '%{http_code}')" = 200 ] && break; sleep 1; done
+check "网关重启后不用等入口变化，HTTPS 照常可用" "[ \"\$(curl_gw $H https -o /dev/null -w '%{http_code}/%{ssl_verify_result}')\" = 200/0 ]"
 
 step "5. 生产环境：AI 提交，人在审批页批准"
 out=$(mcp plan "{\"descriptions_file\":\"$EX/site-prod.yaml\",\"reason\":\"生产环境上线\"}")
