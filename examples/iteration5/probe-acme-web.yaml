@@ -1,0 +1,11 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: probe, tenant: acme, project: web, env: dev }
+spec:
+  source: { type: image, image: "docker.io/library/nginx:1.27-alpine" }
+  ports: [ { name: http, port: 80 } ]
+  health: { path: / }
+  resources: { cpu: 50m, memory: 64Mi }

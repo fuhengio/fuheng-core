@@ -1,0 +1,12 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 用来探测网络是否可达的小应用：另一个租户 globex 里一个，同租户另一个项目 acme/web 里一个
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: probe, tenant: globex, project: shop, env: dev }
+spec:
+  source: { type: image, image: "docker.io/library/nginx:1.27-alpine" }
+  ports: [ { name: http, port: 80 } ]
+  health: { path: / }
+  resources: { cpu: 50m, memory: 64Mi }

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use fuheng_api::{
     App, Credential, Data, Phase,
-    keystore::{POSTGRES_KEYS, credential_secret, data_secret, env_prefix, postgres_url},
+    keystore::{Endpoint, credential_secret, data_secret, dependency_env, env_prefix},
     naming::project_namespace,
 };
 use k8s_openapi::api::core::v1::{EnvVar, EnvVarSource, Secret, SecretKeySelector};
@@ -80,9 +80,6 @@ pub async fn resolve(client: &Client, app: &App) -> Result<Resolved, Error> {
                     let why = st.message.clone().map(|m| format!("：{m}")).unwrap_or_default();
                     return Ok(Resolved::Waiting(format!("等待 Data {} 就绪（{}{why}）", dep.name, st.phase)));
                 };
-                if data.spec.protocol != "postgres" {
-                    return Ok(Resolved::Unsupported(format!("暂不支持注入 {} 协议的连接信息", data.spec.protocol)));
-                }
                 let (sns, sname) = match &data.spec.credential {
                     Some(c) => credential_secret(&owner.tenant, &c.credential),
                     None => (ns.clone(), data_secret(&dep.name)),
@@ -92,15 +89,11 @@ pub async fn resolve(client: &Client, app: &App) -> Result<Resolved, Error> {
                 };
                 let (user, pass) = (acct.get("username").cloned().unwrap_or_default(), acct.get("password").cloned().unwrap_or_default());
                 let prefix = env_prefix(&dep.name);
-                let vals = [
-                    ep.host.clone(),
-                    ep.port.to_string(),
-                    ep.database.clone(),
-                    user.clone(),
-                    pass.clone(),
-                    postgres_url(&user, &pass, &ep.host, ep.port, &ep.database),
-                ];
-                for (k, v) in POSTGRES_KEYS.iter().zip(vals) {
+                let e = Endpoint { host: &ep.host, port: ep.port, database: &ep.database, username: &user, password: &pass };
+                let Some(vals) = dependency_env(&data.spec.protocol, &e) else {
+                    return Ok(Resolved::Unsupported(format!("暂不支持注入 {} 协议的连接信息", data.spec.protocol)));
+                };
+                for (k, v) in vals {
                     let name = format!("{prefix}{k}");
                     inj.values.insert(name.clone(), v);
                     inj.env.push(secret_env(&app_name, &name));

@@ -1,0 +1,8 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# globex 的配额：合计 1 核、1GiB 内存、5GiB 存储；接入的 AI 助手每个会话最多拿走 500 字节的业务内容
+apiVersion: fuheng.dev/v0
+kind: Policy
+metadata: { name: quota, tenant: globex }
+spec: { type: quota, limits: { cpu: "1", memory: 1Gi, storage: 5Gi, externalHarnessEgressBytesPerSession: 500 } }

@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+#
+# 符衡单机一条命令安装（微型档 2 核 4GB 起，Ubuntu 22.04 / 24.04 / 26.04）。
+#
+#   sudo bash install.sh --bundle fuheng-<版本>-linux-amd64.tar.gz [--base-domain apps.example.com]
+#
+# 做的事：检查系统 → 装 k3s（不装自带的 Traefik，80、443 留给符衡的入口网关）→ 导入符衡镜像 →
+# 装命令行 → 部署内核、参考能力包、入口网关 → 预拉数据库与缓存镜像 → 打印用时和下一步。
+# 可重复执行：已装好的部分会跳过或原地更新。
+#
+# 环境变量：
+#   K3S_VERSION        k3s 版本，默认与开发、CI 一致
+#   INSTALL_K3S_MIRROR 设为 cn 时从国内镜像站下载 k3s
+#   SKIP_PREPULL=1     不预拉数据库与缓存镜像（离线环境自行导入）
+set -euo pipefail
+
+K3S_VERSION="${K3S_VERSION:-v1.37.2+k3s1}"
+BUNDLE=""
+BASE_DOMAIN="fuheng.local"
+START=$(date +%s)
+
+say()  { echo "[$(( $(date +%s) - START ))s] $*"; }
+die()  { echo "安装失败：$*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bundle) BUNDLE="$2"; shift 2 ;;
+    --base-domain) BASE_DOMAIN="$2"; shift 2 ;;
+    -h|--help) sed -n '3,18p' "$0"; exit 0 ;;
+    *) die "不认识的参数 $1（用 --help 查看用法）" ;;
+  esac
+done
+
+# ---------- 1. 检查系统 ----------
+[ "$(id -u)" = 0 ] || die "需要 root 权限：请用 sudo 运行"
+[ "$(uname -s)" = Linux ] || die "只支持 Linux"
+case "$(uname -m)" in x86_64|amd64) ;; *) die "当前只提供 x86_64 的安装包" ;; esac
+. /etc/os-release 2>/dev/null || true
+case "${ID:-}" in
+  ubuntu|debian) ;;
+  *) echo "提示：未在 ${PRETTY_NAME:-该系统} 上验证过，继续安装" ;;
+esac
+CPUS=$(nproc)
+MEM_MB=$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo)
+say "系统：${PRETTY_NAME:-Linux}，${CPUS} 核，内存 ${MEM_MB} MB"
+# 2 核 4GB 的云主机实际可用内存约 3.6GB
+if [ "$CPUS" -lt 2 ] || [ "$MEM_MB" -lt 3400 ]; then
+  die "至少需要 2 核、4GB 内存（微型档），当前 ${CPUS} 核、${MEM_MB} MB"
+fi
+TIER=微型; [ "$CPUS" -ge 4 ] && [ "$MEM_MB" -ge 7400 ] && TIER=小型
+say "规格档位：$TIER"
+for p in 80 443; do
+  if ss -ltnH "sport = :$p" 2>/dev/null | grep -q . && ! pgrep -x fuheng-gateway >/dev/null; then
+    die "端口 $p 已被占用（入口网关需要 80 和 443），请先停掉占用它的程序"
+  fi
+done
+
+[ -n "$BUNDLE" ] || die "请用 --bundle 指定安装包（fuheng-<版本>-linux-amd64.tar.gz）"
+[ -f "$BUNDLE" ] || die "找不到安装包 $BUNDLE"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+tar -xzf "$BUNDLE" -C "$WORK"
+[ -x "$WORK/fuheng" ] || die "安装包里没有 fuheng 命令行"
+say "安装包：$(cat "$WORK/VERSION" 2>/dev/null || echo 未知版本)"
+
+# ---------- 2. 安装 k3s ----------
+if command -v k3s >/dev/null && k3s --version | grep -q "${K3S_VERSION%%+*}"; then
+  say "k3s ${K3S_VERSION} 已安装，跳过"
+else
+  say "安装 k3s ${K3S_VERSION}"
+  URL=https://get.k3s.io
+  [ "${INSTALL_K3S_MIRROR:-}" = cn ] && URL=https://rancher-mirror.rancher.cn/k3s/k3s-install.sh
+  curl -sfL "$URL" | INSTALL_K3S_VERSION="$K3S_VERSION" sh -s - --write-kubeconfig-mode 644 --disable traefik >/dev/null
+fi
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+# 节点注册之前 kubectl wait 会因"找不到资源"立即失败，先等节点出现
+for _ in $(seq 1 90); do k3s kubectl get node -o name 2>/dev/null | grep -q node && break; sleep 2; done
+k3s kubectl wait --for=condition=Ready node --all --timeout=180s >/dev/null || die "k3s 节点没有就绪：journalctl -u k3s 查看原因"
+say "k3s 就绪"
+
+# ---------- 3. 导入镜像、装命令行 ----------
+for img in "$WORK"/images/*.tar; do
+  k3s ctr -n k8s.io images import "$img" >/dev/null 2>&1 || die "导入镜像 $(basename "$img") 失败"
+done
+say "已导入 $(ls "$WORK"/images/*.tar | wc -l) 个镜像"
+install -m 0755 "$WORK/fuheng" /usr/local/bin/fuheng
+ln -sf /usr/local/bin/fuheng /usr/local/bin/fh
+say "命令行：/usr/local/bin/fuheng（简写 fh）"
+
+# ---------- 4. 部署符衡 ----------
+fuheng install --base-domain "$BASE_DOMAIN" >"$WORK/install.log" 2>&1 || { cat "$WORK/install.log"; die "部署失败"; }
+say "内核、参考能力包、入口网关已部署（基础域名 $BASE_DOMAIN）"
+
+# ---------- 5. 预拉数据库与缓存镜像，第一次建库时不用等下载 ----------
+if [ "${SKIP_PREPULL:-}" != 1 ]; then
+  for img in $(k3s kubectl -n fuheng-system get deploy pg-hosted kv-hosted -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].env[?(@.name=="PG_IMAGE")].value}{.spec.template.spec.containers[0].env[?(@.name=="KV_IMAGE")].value} {end}'); do
+    k3s ctr -n k8s.io images pull "$img" >/dev/null 2>&1 && say "已预拉 $img" || say "预拉 $img 失败（第一次建库时再下载）"
+  done
+fi
+
+ELAPSED=$(( $(date +%s) - START ))
+echo
+echo "符衡安装完成，用时 $((ELAPSED / 60)) 分 $((ELAPSED % 60)) 秒。"
+echo
+echo "下一步："
+echo "  1. 给 AI 助手签发身份：  fuheng agent create harness -t <租户> -o harness.kubeconfig"
+echo "  2. 接入 Claude Code：    claude mcp add fuheng -- fuheng mcp --kubeconfig harness.kubeconfig"
+echo "  3. 打开审批页：          fuheng console   （在本机浏览器访问 http://127.0.0.1:7788）"
+echo "  4. 浏览器信任平台根证书：fuheng ca > fuheng-ca.pem，导入后可直接访问 https://<应用>.<租户>.$BASE_DOMAIN"

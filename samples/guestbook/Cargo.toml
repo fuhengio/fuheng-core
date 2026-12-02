@@ -1,0 +1,20 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "guestbook"
+description = "示例留言板：留言存在 PostgreSQL，首页访问次数用缓存计数。用于演示和 H1 测试"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form"] }
+serde.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
+tokio-postgres.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -41,11 +41,12 @@ pub fn summarize(obj: &DynamicObject) -> Summary {
         }
         format!("{ready}/{desired}")
     } else if let Some(ep) = st.get("endpoint") {
+        // 缓存等没有"库"的引擎，地址里不带 /库名
+        let db = ep.get("database").and_then(Value::as_str).filter(|d| !d.is_empty()).map(|d| format!("/{d}")).unwrap_or_default();
         let addr = format!(
-            "{}:{}/{}",
+            "{}:{}{db}",
             ep.get("host").and_then(Value::as_str).unwrap_or(""),
             ep.get("port").and_then(Value::as_i64).unwrap_or(0),
-            ep.get("database").and_then(Value::as_str).unwrap_or("")
         );
         details.push(("连接地址".into(), addr.clone()));
         if let Some(p) = s("provider") {

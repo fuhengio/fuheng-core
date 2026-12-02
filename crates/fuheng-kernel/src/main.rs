@@ -14,17 +14,19 @@ mod data;
 mod deps;
 mod plan;
 mod provider;
+mod quota;
 mod route;
 mod status;
+mod tenancy;
 mod workload;
 
 use std::{fmt::Debug, sync::Arc, time::Duration};
 
 use fuheng_api::{App, Credential, Data, KERNEL_MANAGER, Route, keystore::KEYSTORE_LABEL, labels, plan::Plan};
-use futures::{Stream, StreamExt, future::join5, stream::select};
+use futures::{Stream, StreamExt, stream::select};
 use k8s_openapi::api::{
     apps::v1::Deployment,
-    core::v1::{Secret, Service},
+    core::v1::{Namespace, Secret, Service},
 };
 use kube::{
     Client, Resource, ResourceExt,
@@ -108,7 +110,17 @@ async fn main() -> anyhow::Result<()> {
         .shutdown_on_signal()
         .run(route::reconcile, on_error, ctx.clone())
         .for_each(drain);
-    join5(apps, data, creds, plans, routes).await;
+    // 租户隔离：带租户标签的命名空间配网络、默认资源与配额；任何 Policy 变化都重新核对
+    let policy_ar = plan::ar(plan::kind_of("Policy").expect("Policy"));
+    let policy_changes = watcher(Api::<kube::api::DynamicObject>::all_with(client.clone(), &policy_ar), watcher::Config::default())
+        .touched_objects()
+        .filter_map(|r| async move { r.ok().map(|_| ()) });
+    let tenancy = Controller::new(Api::<Namespace>::all(client.clone()), watcher::Config::default().labels(labels::TENANT))
+        .reconcile_all_on(policy_changes)
+        .shutdown_on_signal()
+        .run(tenancy::reconcile, on_error, ctx.clone())
+        .for_each(drain);
+    futures::join!(apps, data, creds, plans, routes, tenancy);
     info!("符衡内核已退出");
     Ok(())
 }

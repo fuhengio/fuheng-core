@@ -8,7 +8,7 @@ use std::time::Duration;
 use fuheng_proto::v0::error::Code;
 use tokio_postgres::{Client, Config, NoTls};
 
-use crate::store::OpError;
+use fuheng_provider_kit::OpError;
 
 pub async fn connect(host: &str, user: &str, password: &str, database: &str) -> Result<Client, tokio_postgres::Error> {
     let mut cfg = Config::new();

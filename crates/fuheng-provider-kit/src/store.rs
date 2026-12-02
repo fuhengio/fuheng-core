@@ -1,7 +1,9 @@
 // Copyright 2026 成都商盟互动科技有限公司
 // SPDX-License-Identifier: Apache-2.0
 
-//! 操作与实例的登记。内存里一份，ConfigMap 里一份，适配器重启后能接着查到（契约 L3），
+//! 操作与实例的登记。各能力包共用。
+//!
+//! 内存里一份，ConfigMap 里一份，适配器重启后能接着查到（契约 L3），
 //! 幂等键至少保留 7 天（L2）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -18,11 +20,9 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 pub const NAMESPACE: &str = "fuheng-system";
-const CONFIGMAP: &str = "pg-hosted-state";
-const MANAGER: &str = "fuheng-pg-hosted";
 const KEEP_SECS: i64 = 7 * 86400;
 
-/// 实例落在哪里
+/// 实例落在哪里。database 对没有"库"的引擎（如缓存）可以为空
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Placement {
     pub dedicated: bool,
@@ -34,6 +34,7 @@ pub struct Placement {
 }
 
 impl Placement {
+    /// 集群服务的域名
     pub fn host(&self) -> String {
         format!("{}.{}.svc", self.cluster, self.namespace)
     }
@@ -107,6 +108,9 @@ struct Inner {
 
 pub struct Store {
     client: Client,
+    /// 存放操作记录的 ConfigMap（各能力包各用一个，如 pg-hosted-state）
+    configmap: String,
+    manager: String,
     inner: Mutex<Inner>,
 }
 
@@ -119,11 +123,11 @@ pub enum Admit {
 
 impl Store {
     /// 从 ConfigMap 载入；返回未结束、需要续跑的操作
-    pub async fn load(client: Client) -> anyhow::Result<(Self, Vec<OpRecord>)> {
+    pub async fn load(client: Client, configmap: &str, manager: &str) -> anyhow::Result<(Self, Vec<OpRecord>)> {
         let cms: Api<ConfigMap> = Api::namespaced(client.clone(), NAMESPACE);
         let mut inner = Inner::default();
         let mut resume = Vec::new();
-        if let Some(cm) = cms.get_opt(CONFIGMAP).await? {
+        if let Some(cm) = cms.get_opt(configmap).await? {
             for (k, v) in cm.data.unwrap_or_default() {
                 if let Some(id) = k.strip_prefix("op.") {
                     match serde_json::from_str::<OpRecord>(&v) {
@@ -145,16 +149,17 @@ impl Store {
                 }
             }
         }
-        Ok((Store { client, inner: Mutex::new(inner) }, resume))
+        Ok((Store { client, configmap: configmap.into(), manager: manager.into(), inner: Mutex::new(inner) }, resume))
     }
 
     async fn persist(&self, entries: serde_json::Map<String, serde_json::Value>) {
         let cms: Api<ConfigMap> = Api::namespaced(self.client.clone(), NAMESPACE);
-        let body = json!({ "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": CONFIGMAP }, "data": entries });
+        let cm = self.configmap.as_str();
+        let body = json!({ "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": cm }, "data": entries });
         // 合并补丁：只写本次变化的键；值为 null 表示删除
-        let res = match cms.get_opt(CONFIGMAP).await {
-            Ok(Some(_)) => cms.patch(CONFIGMAP, &PatchParams::default(), &Patch::Merge(&body)).await,
-            _ => cms.patch(CONFIGMAP, &PatchParams::apply(MANAGER), &Patch::Apply(&body)).await,
+        let res = match cms.get_opt(cm).await {
+            Ok(Some(_)) => cms.patch(cm, &PatchParams::default(), &Patch::Merge(&body)).await,
+            _ => cms.patch(cm, &PatchParams::apply(&self.manager), &Patch::Apply(&body)).await,
         };
         if let Err(e) = res {
             warn!(error = %e, "写入操作记录失败，重启后可能查不到这次操作");
@@ -292,6 +297,7 @@ impl From<kube::Error> for OpError {
     }
 }
 
+#[cfg(feature = "postgres")]
 impl From<tokio_postgres::Error> for OpError {
     fn from(e: tokio_postgres::Error) -> Self {
         let detail = e.as_db_error().map(|d| d.message().to_string()).unwrap_or_else(|| e.to_string());

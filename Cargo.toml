@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/*", "packages/*"]
+members = ["crates/*", "packages/*", "samples/*"]
 exclude = ["spikes"]
 
 [workspace.package]
@@ -16,6 +16,7 @@ publish = false
 [workspace.dependencies]
 fuheng-api = { path = "crates/fuheng-api" }
 fuheng-proto = { path = "crates/fuheng-proto" }
+fuheng-provider-kit = { path = "crates/fuheng-provider-kit" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"

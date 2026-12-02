@@ -1,0 +1,13 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 超配额：最多 4 个副本，每个 512Mi，合计超过 globex 的 1GiB
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: big, tenant: globex, project: shop, env: dev }
+spec:
+  source: { type: image, image: "docker.io/library/nginx:1.27-alpine" }
+  ports: [ { name: http, port: 80 } ]
+  health: { path: / }
+  replicas: { min: 1, max: 4 }
+  resources: { cpu: 100m, memory: 512Mi }

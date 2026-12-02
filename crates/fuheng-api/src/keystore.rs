@@ -40,10 +40,45 @@ pub fn env_prefix(data_name: &str) -> String {
 
 /// postgres 协议注入的键
 pub const POSTGRES_KEYS: [&str; 6] = ["HOST", "PORT", "DATABASE", "USERNAME", "PASSWORD", "URL"];
+/// redis 协议注入的键（缓存没有"库"）
+pub const REDIS_KEYS: [&str; 5] = ["HOST", "PORT", "USERNAME", "PASSWORD", "URL"];
 
 /// 生成连接串。口令按 URL 编码
 pub fn postgres_url(user: &str, password: &str, host: &str, port: i64, database: &str) -> String {
     format!("postgresql://{}:{}@{host}:{port}/{database}", url_encode(user), url_encode(password))
+}
+
+pub fn redis_url(user: &str, password: &str, host: &str, port: i64) -> String {
+    format!("redis://{}:{}@{host}:{port}/0", url_encode(user), url_encode(password))
+}
+
+/// 连接信息
+pub struct Endpoint<'a> {
+    pub host: &'a str,
+    pub port: i64,
+    pub database: &'a str,
+    pub username: &'a str,
+    pub password: &'a str,
+}
+
+/// 按协议给出要注入的键和值（不含前缀，按契约 kinds.yaml 的 dependency_env）；不支持的协议返回 None
+pub fn dependency_env(protocol: &str, e: &Endpoint) -> Option<Vec<(&'static str, String)>> {
+    let vals: Vec<String> = match protocol {
+        "postgres" => vec![
+            e.host.into(),
+            e.port.to_string(),
+            e.database.into(),
+            e.username.into(),
+            e.password.into(),
+            postgres_url(e.username, e.password, e.host, e.port, e.database),
+        ],
+        "redis" => {
+            vec![e.host.into(), e.port.to_string(), e.username.into(), e.password.into(), redis_url(e.username, e.password, e.host, e.port)]
+        }
+        _ => return None,
+    };
+    let keys: &[&'static str] = if protocol == "postgres" { &POSTGRES_KEYS } else { &REDIS_KEYS };
+    Some(keys.iter().copied().zip(vals).collect())
 }
 
 fn url_encode(s: &str) -> String {
@@ -77,5 +112,18 @@ mod tests {
         let keys: Vec<&str> = dep["by_protocol"]["postgres"]["keys"].as_sequence().unwrap().iter().filter_map(|k| k.as_str()).collect();
         assert_eq!(keys, POSTGRES_KEYS);
         assert_eq!(dep["by_protocol"]["postgres"]["url"].as_str(), Some("postgresql://{USERNAME}:{PASSWORD}@{HOST}:{PORT}/{DATABASE}"));
+        let keys: Vec<&str> = dep["by_protocol"]["redis"]["keys"].as_sequence().unwrap().iter().filter_map(|k| k.as_str()).collect();
+        assert_eq!(keys, REDIS_KEYS);
+        assert_eq!(dep["by_protocol"]["redis"]["url"].as_str(), Some("redis://{USERNAME}:{PASSWORD}@{HOST}:{PORT}/0"));
+    }
+
+    #[test]
+    fn env_by_protocol() {
+        let e = Endpoint { host: "h", port: 6379, database: "", username: "u", password: "p w" };
+        let r = dependency_env("redis", &e).unwrap();
+        assert_eq!(r.len(), 5);
+        assert_eq!(r[4], ("URL", "redis://u:p%20w@h:6379/0".to_string()));
+        assert_eq!(dependency_env("postgres", &e).unwrap().len(), 6);
+        assert!(dependency_env("mysql", &e).is_none());
     }
 }

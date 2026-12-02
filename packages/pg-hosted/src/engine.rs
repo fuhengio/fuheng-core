@@ -1,0 +1,190 @@
+// Copyright 2026 成都商盟互动科技有限公司
+// SPDX-License-Identifier: Apache-2.0
+
+//! PostgreSQL 的托管方式：共用集群里分库，或每个实例一个独立集群。
+
+use std::{collections::HashMap, time::Duration};
+
+use fuheng_api::naming::{project_namespace, tenant_namespace};
+use fuheng_proto::v0::{self as pb, error::Code, health_response::Status as HStatus};
+use fuheng_provider_kit::{Engine, Job, Kit, OpError, Placement, k8s};
+
+use crate::{
+    cluster::{self, ClusterSpec},
+    sql,
+};
+
+pub const PROVIDER: &str = "pg-hosted";
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(9 * 60);
+
+pub struct Postgres;
+
+/// 由请求算出实例应落的位置
+pub fn placement_for(job: &Job) -> Placement {
+    // 值为 null 的字段视同没写
+    let dedicated =
+        job.spec.get("instance").and_then(|v| v.as_str()) == Some("dedicated") || job.spec.get("engine").is_some_and(|v| !v.is_null());
+    let (namespace, cluster) = if dedicated {
+        (project_namespace(&job.tenant, &job.project, &job.env), format!("pg-{}", k8s::short_hash(&job.instance, 8)))
+    } else {
+        (tenant_namespace(&job.tenant), "pg-shared".to_string())
+    };
+    Placement {
+        dedicated,
+        namespace,
+        cluster,
+        database: format!("db_{}", k8s::short_hash(&job.instance, 12)),
+        username: String::new(),
+        secret_ref: job.secret_ref.clone(),
+    }
+}
+
+async fn admin(kit: &Kit, p: &Placement, timeout: Duration) -> Result<tokio_postgres::Client, OpError> {
+    let pw = k8s::admin_password(&kit.client, &p.namespace, &p.cluster).await?;
+    sql::wait_admin(&p.host(), &pw, timeout).await
+}
+
+#[tonic::async_trait]
+impl Engine for Postgres {
+    fn describe(&self) -> pb::DescribeResponse {
+        pb::DescribeResponse {
+            provider: PROVIDER.into(),
+            capability: "data.relational".into(),
+            contract_version: "v0".into(),
+            conformance_level: "hosted".into(),
+            engine_versions: vec![cluster::ENGINE_VERSION.into()],
+            actions: vec![],
+            supported_methods: ["Describe", "Install", "Configure", "Start", "Stop", "Uninstall", "Health", "GetOperation"]
+                .map(String::from)
+                .to_vec(),
+        }
+    }
+
+    fn placement_for(&self, job: &Job) -> Placement {
+        placement_for(job)
+    }
+
+    fn outputs(&self, p: &Placement) -> HashMap<String, String> {
+        HashMap::from([
+            ("host".into(), p.host()),
+            ("port".into(), cluster::PORT.to_string()),
+            ("database".into(), p.database.clone()),
+            ("username".into(), p.username.clone()),
+            ("mode".into(), if p.dedicated { "dedicated" } else { "shared" }.into()),
+        ])
+    }
+
+    fn validate(&self, job: &Job) -> Result<(), OpError> {
+        match job.spec.pointer("/engine/version").and_then(|v| v.as_str()) {
+            Some(v) if v != cluster::ENGINE_VERSION => {
+                Err(OpError::new(Code::InvalidArgument, format!("只提供 PostgreSQL {}，不支持 {v}", cluster::ENGINE_VERSION)))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn install(&self, kit: &Kit, op: &str, job: &Job, p: &Placement, password: &str) -> Result<(), OpError> {
+        let spec = ClusterSpec {
+            namespace: p.namespace.clone(),
+            name: p.cluster.clone(),
+            tenant: job.tenant.clone(),
+            cpu: p.dedicated.then(|| job.resources.get("cpu").cloned()).flatten(),
+            memory: p.dedicated.then(|| job.resources.get("memory").cloned()).flatten(),
+            storage: job.resources.get("storage").cloned().unwrap_or_else(|| if p.dedicated { "1Gi" } else { "2Gi" }.into()),
+        };
+        let admin_pw = cluster::ensure(&kit.client, &spec).await?;
+        kit.step(op, "cluster").await;
+        let admin = sql::wait_admin(&p.host(), &admin_pw, INSTALL_TIMEOUT).await?;
+        kit.step(op, "ready").await;
+        sql::ensure_role_and_db(&admin, &p.username, password, &p.database).await?;
+        kit.step(op, "database").await;
+        Ok(())
+    }
+
+    async fn start(&self, kit: &Kit, p: &Placement, password: &str) -> Result<(), OpError> {
+        let admin = admin(kit, p, Duration::from_secs(120)).await?;
+        sql::set_login(&admin, &p.username, true).await?;
+        sql::verify_user(&p.host(), &p.username, password, &p.database).await
+    }
+
+    async fn stop(&self, kit: &Kit, p: &Placement) -> Result<(), OpError> {
+        let admin = admin(kit, p, Duration::from_secs(60)).await?;
+        sql::set_login(&admin, &p.username, false).await
+    }
+
+    async fn uninstall(&self, kit: &Kit, p: &Placement, keep_data: bool) -> Result<(), OpError> {
+        if keep_data {
+            // 保留数据：禁止登录；独立集群停掉计算部分，数据卷留下
+            if let Ok(admin) = admin(kit, p, Duration::from_secs(30)).await {
+                sql::set_login(&admin, &p.username, false).await?;
+            }
+            if p.dedicated {
+                cluster::remove(&kit.client, &p.namespace, &p.cluster, true).await?;
+            }
+        } else if p.dedicated {
+            cluster::remove(&kit.client, &p.namespace, &p.cluster, false).await?;
+        } else {
+            let admin = admin(kit, p, Duration::from_secs(60)).await?;
+            sql::drop_db_and_role(&admin, &p.username, &p.database).await?;
+        }
+        Ok(())
+    }
+
+    async fn health(&self, kit: &Kit, p: &Placement) -> Result<(HStatus, String), String> {
+        let admin = admin(kit, p, Duration::from_secs(3)).await.map_err(|e| e.message)?;
+        let row = admin
+            .query_opt(
+                "SELECT r.rolcanlogin FROM pg_database d JOIN pg_roles r ON r.rolname = $2 WHERE d.datname = $1",
+                &[&p.database, &p.username],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        match row.map(|r| r.get::<_, bool>(0)) {
+            None => Err(format!("库 {} 或账号 {} 不存在", p.database, p.username)),
+            Some(false) => Ok((HStatus::Degraded, "实例已停止（账号禁止登录）".to_string())),
+            Some(true) => Ok((HStatus::Healthy, String::new())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn j(spec: serde_json::Value) -> Job {
+        Job {
+            method: "Install".into(),
+            instance: "d-0000".into(),
+            tenant: "acme".into(),
+            project: "shop".into(),
+            env: "dev".into(),
+            spec,
+            secret_ref: "f-acme/x".into(),
+            resources: Default::default(),
+            keep_data: true,
+        }
+    }
+
+    #[test]
+    fn shared_goes_to_tenant_cluster() {
+        let p = placement_for(&j(serde_json::json!({ "instance": "shared" })));
+        assert_eq!((p.dedicated, p.namespace.as_str(), p.cluster.as_str()), (false, "f-acme", "pg-shared"));
+        assert!(p.database.starts_with("db_") && p.database.len() == 15);
+        assert_eq!(p.host(), "pg-shared.f-acme.svc");
+    }
+
+    #[test]
+    fn dedicated_or_engine_goes_to_own_cluster() {
+        let p = placement_for(&j(serde_json::json!({ "instance": "dedicated" })));
+        assert_eq!(p.namespace, "f-acme-shop-dev");
+        assert!(p.dedicated && p.cluster.starts_with("pg-") && p.cluster != "pg-shared");
+        assert!(placement_for(&j(serde_json::json!({ "engine": { "name": "postgresql", "version": "17" } }))).dedicated);
+        assert!(!placement_for(&j(serde_json::json!({ "engine": null, "instance": null }))).dedicated, "null 视同没写");
+    }
+
+    #[test]
+    fn rejects_other_engine_versions() {
+        assert!(Postgres.validate(&j(serde_json::json!({ "engine": { "name": "postgresql", "version": "16" } }))).is_err());
+        assert!(Postgres.validate(&j(serde_json::json!({ "engine": { "name": "postgresql", "version": "17" } }))).is_ok());
+    }
+}

@@ -1,0 +1,13 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 跨租户互通，目标一方（acme）的声明：允许 globex/shop 访问 acme/board
+apiVersion: fuheng.dev/v0
+kind: Policy
+metadata: { name: from-globex, tenant: acme }
+spec:
+  type: network
+  allow:
+    - from: { tenant: globex, project: shop }
+      to: { tenant: acme, project: board }
+      ports: [ 8080 ]

@@ -114,6 +114,9 @@ enum Cmd {
         /// PostgreSQL 参考能力包的镜像
         #[arg(long, default_value = install::DEFAULT_PG_IMAGE)]
         pg_image: String,
+        /// 缓存参考能力包的镜像
+        #[arg(long, default_value = install::DEFAULT_KV_IMAGE)]
+        kv_image: String,
         /// 入口网关的镜像
         #[arg(long, default_value = install::DEFAULT_GATEWAY_IMAGE)]
         gateway_image: String,
@@ -493,9 +496,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             credential::set(&client, &name, &tenant).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Install { image, pg_image, gateway_image, base_domain, no_packages, crds_only } => {
+        Cmd::Install { image, pg_image, kv_image, gateway_image, base_domain, no_packages, crds_only } => {
             let client = client().await?;
-            let images = install::Images { kernel: image, pg: pg_image, gateway: gateway_image, base_domain };
+            let images = install::Images { kernel: image, pg: pg_image, kv: kv_image, gateway: gateway_image, base_domain };
             install::install(&client, &images, crds_only, no_packages).await?;
             Ok(ExitCode::SUCCESS)
         }

@@ -45,15 +45,15 @@ use assemble::{ApprovalRule, Inputs, Item};
 pub const KERNEL_USER: &str = "system:serviceaccount:fuheng-system:fuheng-kernel";
 const PLAN_TTL_SECS: i64 = 24 * 3600;
 
-fn ar(kind: &KindInfo) -> ApiResource {
+pub(crate) fn ar(kind: &KindInfo) -> ApiResource {
     ApiResource::from_gvk_with_plural(&GroupVersionKind::gvk(fuheng_api::GROUP, fuheng_api::VERSION, kind.kind), kind.plural)
 }
 
-fn objects(client: &Client, ns: &str, kind: &KindInfo) -> Api<DynamicObject> {
+pub(crate) fn objects(client: &Client, ns: &str, kind: &KindInfo) -> Api<DynamicObject> {
     Api::namespaced_with(client.clone(), ns, &ar(kind))
 }
 
-fn kind_of(name: &str) -> Option<&'static KindInfo> {
+pub(crate) fn kind_of(name: &str) -> Option<&'static KindInfo> {
     kinds::KINDS.iter().find(|k| k.kind == name)
 }
 
@@ -226,6 +226,20 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
                     }
                 }
             }
+            "Policy" => {
+                let foreign: Vec<_> = crate::tenancy::allows_of(&dry["spec"])
+                    .into_iter()
+                    .filter(|a| !crate::tenancy::own_rule(&tenant, a))
+                    .map(|a| format!("{} → {}", a.from.tenant, a.to.tenant))
+                    .collect();
+                if !foreign.is_empty() {
+                    unsupported.push(format!(
+                        "{}：放行规则至少一端要是本租户 {tenant}，不能替别的租户声明（{}）",
+                        t.display(),
+                        foreign.join("、")
+                    ));
+                }
+            }
             "Route" => {
                 if let Ok(r) = serde_json::from_value::<fuheng_api::Route>(dry.clone())
                     && let Err(m) = crate::route::check_supported(&r)
@@ -286,6 +300,11 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
     }
     if envs.len() > 1 {
         return refuse(ctx, plan, format!("一个计划只能涉及一个环境，这里有 {}", envs.into_iter().collect::<Vec<_>>().join("、"))).await;
+    }
+    let over = quota_violations(client, &tenant, &items).await?;
+    if !over.is_empty() {
+        return refuse(ctx, plan, format!("超出租户 {tenant} 的配额：{}。请调小资源或副本数，或请租户管理员调整配额", over.join("；")))
+            .await;
     }
     let now = unix_now();
     if items.is_empty() {
@@ -362,6 +381,48 @@ pub async fn grant_agents(client: &Client, ns: &str, tenant: &str) -> Result<(),
         .patch(AGENT_ROLE, &PatchParams::apply(KERNEL_MANAGER).force(), &Patch::Apply(&rb))
         .await?;
     Ok(())
+}
+
+/// 按租户的 quota 策略核对这次变更（H3 的"超配额"在计划阶段拦下）
+async fn quota_violations(client: &Client, tenant: &str, items: &[Item]) -> Result<Vec<String>, Error> {
+    use std::collections::BTreeMap;
+    let selector = ListParams::default().labels(&format!("{}={tenant}", labels::TENANT));
+    let key_of = |i: &Item| {
+        let kind = kind_of(&i.kind)?;
+        Some((i.kind.clone(), namespace_of(tenant, kind, i.project.as_deref(), i.env.as_deref())?, i.name.clone()))
+    };
+    // 策略：集群里现有的，叠加这次计划里新写或删除的
+    let mut policies: BTreeMap<String, Value> = BTreeMap::new();
+    let pk = kind_of("Policy").expect("Policy");
+    for p in objects(client, &tenant_namespace(tenant), pk).list(&ListParams::default()).await?.items {
+        policies.insert(p.name_any(), p.data["spec"].clone());
+    }
+    for i in items.iter().filter(|i| i.kind == "Policy") {
+        match &i.normalized {
+            Some(n) => policies.insert(i.name.clone(), n["spec"].clone()),
+            None => policies.remove(&i.name),
+        };
+    }
+    let limits = crate::quota::merge_limits(policies.values());
+    if limits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut before = BTreeMap::new();
+    for kind in ["App", "Data"] {
+        let k = kind_of(kind).expect("种类");
+        for o in Api::<DynamicObject>::all_with(client.clone(), &ar(k)).list(&selector).await?.items {
+            before.insert((kind.to_string(), o.namespace().unwrap_or_default(), o.name_any()), o.data["spec"].clone());
+        }
+    }
+    let mut after = before.clone();
+    for i in items.iter().filter(|i| matches!(i.kind.as_str(), "App" | "Data")) {
+        let Some(key) = key_of(i) else { continue };
+        match &i.normalized {
+            Some(n) => after.insert(key, n["spec"].clone()),
+            None => after.remove(&key),
+        };
+    }
+    Ok(crate::quota::violations(crate::quota::tenant_usage(&before), crate::quota::tenant_usage(&after), limits))
 }
 
 /// 租户里 approval 类型 Policy 的规则

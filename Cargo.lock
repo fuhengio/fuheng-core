@@ -853,6 +853,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuheng-provider-kit"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "fuheng-api",
+ "fuheng-proto",
+ "k8s-openapi",
+ "kube",
+ "prost-types",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1007,6 +1030,19 @@ checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
 dependencies = [
  "arraydeque",
  "smallvec",
+]
+
+[[package]]
+name = "guestbook"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "axum",
+ "serde",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1496,6 +1532,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kv-hosted"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "fuheng-api",
+ "fuheng-proto",
+ "fuheng-provider-kit",
+ "k8s-openapi",
+ "kube",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1872,20 +1925,14 @@ dependencies = [
  "anyhow",
  "fuheng-api",
  "fuheng-proto",
+ "fuheng-provider-kit",
  "k8s-openapi",
  "kube",
- "prost-types",
- "rand 0.9.5",
- "serde",
  "serde_json",
- "sha2 0.10.9",
- "thiserror",
  "tokio",
  "tokio-postgres",
- "tokio-stream",
  "tonic",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

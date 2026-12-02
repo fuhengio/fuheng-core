@@ -1,0 +1,128 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+#
+# 缓存托管级参考能力包（Valkey，兼容 Redis 协议）。由 fuheng install 读取，KV_HOSTED_IMAGE 会被替换为实际镜像。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kv-hosted
+  namespace: fuheng-system
+---
+# 在项目命名空间里建缓存实例；只读取 SecretMount 引用到的凭证（契约 L8）
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fuheng-kv-hosted
+rules:
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, list, watch, create, patch, update, delete]
+  - apiGroups: [""]
+    resources: [services, secrets]
+    verbs: [get, list, watch, create, patch, update, delete]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, delete, deletecollection]
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, create, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [kv-hosted-state]
+    verbs: [get, patch, update]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fuheng-kv-hosted
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fuheng-kv-hosted
+subjects:
+  - kind: ServiceAccount
+    name: kv-hosted
+    namespace: fuheng-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kv-hosted
+  namespace: fuheng-system
+  labels:
+    app.kubernetes.io/name: kv-hosted
+    app.kubernetes.io/part-of: fuheng
+spec:
+  replicas: 1
+  # 单副本，操作记录在 ConfigMap 里；先停旧的再起新的，避免两个副本同时执行操作
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kv-hosted
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kv-hosted
+        app.kubernetes.io/part-of: fuheng
+    spec:
+      serviceAccountName: kv-hosted
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: adapter
+          image: KV_HOSTED_IMAGE
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: grpc
+              containerPort: 50051
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            periodSeconds: 5
+          env:
+            - name: RUST_LOG
+              value: info
+            # 缓存镜像；私有化或离线部署时改为内部镜像仓库的地址
+            - name: KV_IMAGE
+              value: docker.io/valkey/valkey:8-alpine
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kv-hosted
+  namespace: fuheng-system
+spec:
+  selector:
+    app.kubernetes.io/name: kv-hosted
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+---
+# 提供者登记表：键为 <能力>.<协议>，值为 gRPC 地址。换提供者只改这里，内核不变（H2）
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fuheng-providers
+  namespace: fuheng-system
+data:
+  data.kv.redis: http://kv-hosted.fuheng-system.svc:50051

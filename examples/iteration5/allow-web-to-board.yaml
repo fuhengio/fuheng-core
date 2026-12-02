@@ -1,0 +1,13 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 租户内跨项目放行：acme/web 可以访问 acme/board 里的留言板 8080 端口
+apiVersion: fuheng.dev/v0
+kind: Policy
+metadata: { name: web-to-board, tenant: acme }
+spec:
+  type: network
+  allow:
+    - from: { tenant: acme, project: web }
+      to: { tenant: acme, object: { project: board, kind: App, name: guestbook } }
+      ports: [ 8080 ]

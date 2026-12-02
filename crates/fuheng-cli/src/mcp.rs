@@ -38,6 +38,41 @@ pub struct Session {
     client: Client,
     user: String,
     tenant: String,
+    /// 本会话已返回给外部 Harness 的字节数与上限（KN-03）
+    egress: std::sync::atomic::AtomicU64,
+    egress_limit: u64,
+}
+
+/// 没有配额策略时外部 Harness 会话的累计出站上限，取自契约 registry/routing-matrix.yaml 的
+/// external_harness.default_egress_bytes_per_session
+pub const DEFAULT_EGRESS_BYTES: u64 = 1_048_576;
+
+/// 租户 quota 策略里的 externalHarnessEgressBytesPerSession，多条取最严；没有时用默认值
+pub fn egress_limit<'a>(specs: impl IntoIterator<Item = &'a Value>) -> u64 {
+    specs
+        .into_iter()
+        .filter(|s| s["type"] == "quota")
+        .filter_map(|s| s["limits"]["externalHarnessEgressBytesPerSession"].as_u64())
+        .min()
+        .unwrap_or(DEFAULT_EGRESS_BYTES)
+}
+
+/// 记一笔出站；超出上限时不返回内容（catalog 是平台自己的说明，不计入）
+pub fn admit_egress(used: &std::sync::atomic::AtomicU64, limit: u64, tool: &str, text: &str) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if tool == "catalog" {
+        return Ok(());
+    }
+    let n = text.len() as u64;
+    let before = used.load(Ordering::SeqCst);
+    if before + n > limit {
+        return Err(format!(
+            "本会话返回给 AI 助手的内容已达上限（已返回 {before} 字节，这次 {n} 字节，上限 {limit} 字节），后续内容不再返回。\
+             这是防止业务数据大量流出的限制（KN-03）：请让用户重新开始会话，或请租户管理员在 quota 策略里调整 externalHarnessEgressBytesPerSession"
+        ));
+    }
+    used.fetch_add(n, Ordering::SeqCst);
+    Ok(())
 }
 
 impl Session {
@@ -54,7 +89,15 @@ impl Session {
         if tenant_namespace(&tenant) != ns {
             bail!("服务账号 {user} 不在租户命名空间里");
         }
-        Ok(Session { client, user, tenant })
+        // 读不到策略（如权限不够）时按默认上限，宁严勿松
+        let pk = kinds::KINDS.iter().find(|k| k.kind == "Policy").expect("Policy");
+        let specs: Vec<Value> = Api::<DynamicObject>::namespaced_with(client.clone(), ns, &api_resource(pk))
+            .list(&ListParams::default())
+            .await
+            .map(|l| l.items.into_iter().map(|p| p.data["spec"].clone()).collect())
+            .unwrap_or_default();
+        let egress_limit = egress_limit(specs.iter());
+        Ok(Session { client, user, tenant, egress: Default::default(), egress_limit })
     }
 }
 
@@ -120,11 +163,16 @@ const OVERVIEW: &str = "\
 符衡平台按描述管理以下对象（apiVersion: fuheng.dev/v0）。描述写明 metadata.tenant、project、env，平台据此放进对应的命名空间。
   App         长期运行的服务：镜像、端口、健康检查、副本数、资源、环境变量、依赖
   Data        数据库等有状态资源：目前提供 PostgreSQL（model: relational，protocol: postgres）
+              和缓存（model: kv，protocol: redis，兼容 Redis 协议）
   Credential  凭证：只声明名称和键，值由平台生成或由人录入，不出现在描述里
   Route       对外入口：域名、路径、证书
-  Policy      租户策略：审批、配额等（只能收紧，不能放宽）
+  Policy      租户策略：审批、配额、网络放行（只能收紧，不能放宽）
+现成的示例应用：catalog 的 topic 写 samples 查看（如示例留言板）。
 用法：先用 catalog 查某种对象的写法，再用 plan 生成计划，用 apply 提交并等执行，用 status、diagnose 查看。
 规则：每次变更都先出计划；开发环境通常自动放行，生产环境、改动较多或高风险的变更要人确认，AI 不能代为批准。";
+
+/// 示例留言板的镜像（随平台版本发布）
+pub const GUESTBOOK_IMAGE: &str = concat!("docker.io/fuheng/guestbook:", env!("CARGO_PKG_VERSION"));
 
 fn catalog(topic: Option<&str>) -> String {
     match topic.map(|t| t.to_ascii_lowercase()) {
@@ -152,14 +200,24 @@ spec:
             .into(),
         Some(t) if t == "data" => "\
 Data 的常用字段：
-  model: relational        protocol: postgres        data_class: public | internal | confidential | personal（必填，决定数据能流向哪里）
-  instance: shared（默认，租户共用集群里的一个库）| dedicated（独立实例）
+  数据库：model: relational   protocol: postgres
+  缓存：  model: kv           protocol: redis（兼容 Redis 协议；每个缓存是独立的小实例，数据持久化）
+  data_class: public | internal | confidential | personal（必填，决定数据能流向哪里）
+  instance: shared（默认，数据库为租户共用集群里的一个库）| dedicated（独立实例）
+  targets: { size: 1Gi }   数据盘大小
   credential: { credential: 凭证名 }   省略时平台生成专属账号
+依赖它的 App 会拿到 FUHENG_<名称>_HOST、PORT、USERNAME、PASSWORD、URL（数据库另有 DATABASE）；
+  URL 形如 postgresql://… 或 redis://…
 示例：
 apiVersion: fuheng.dev/v0
 kind: Data
 metadata: { name: orders-db, tenant: acme, project: shop, env: dev }
-spec: { model: relational, protocol: postgres, data_class: internal }"
+spec: { model: relational, protocol: postgres, data_class: internal }
+---
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: cache, tenant: acme, project: shop, env: dev }
+spec: { model: kv, protocol: redis, data_class: internal }"
             .into(),
         Some(t) if t == "credential" => "\
 Credential 只声明凭证，不含值：
@@ -181,7 +239,36 @@ kind: Route
 metadata: { name: web, tenant: acme, project: shop, env: dev }
 spec: { type: http, target: { app: web, port: http }, http: { tls: { mode: auto } } }"
             .into(),
-        Some(t) => format!("没有关于 {t} 的说明。可查：App、Data、Credential、Route。\n\n{OVERVIEW}"),
+        Some(t) if t == "policy" => "\
+Policy 是租户级策略（metadata 只写 name 和 tenant），只能收紧平台规则：
+  type: quota     limits: { cpu: \"2\", memory: 4Gi, storage: 20Gi }   租户合计上限；超出的变更在计划阶段被拒绝
+  type: network   allow: [ { from: { tenant, project }, to: { tenant, project, object: { kind: App, name } }, ports: [8080] } ]
+                  默认不同项目、不同租户之间网络不通；跨租户互通要双方各自写同一条规则
+  type: approval  approvals: [ { actionClass: app.deploy, env: dev, require: human } ]   让某类变更也要人确认
+示例：
+apiVersion: fuheng.dev/v0
+kind: Policy
+metadata: { name: quota, tenant: acme }
+spec: { type: quota, limits: { cpu: \"2\", memory: 4Gi } }"
+            .into(),
+        Some(t) if t == "samples" || t == "sample" || t == "示例" => format!(
+            "\
+现成的示例应用（镜像已在平台里，可直接用）：
+  示例留言板  镜像 {GUESTBOOK_IMAGE}
+    访客留言网站：留言存在 PostgreSQL，首页访问次数用缓存计数。
+    端口 8080（名称写 http），健康检查路径 /healthz。
+    需要依赖一个 PostgreSQL 的 Data 和一个缓存（redis）的 Data；名称随意，应用会按连接串的协议自动认出。
+示例：
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: {{ name: guestbook, tenant: acme, project: shop, env: dev }}
+spec:
+  source: {{ type: image, image: \"{GUESTBOOK_IMAGE}\" }}
+  ports: [ {{ name: http, port: 8080 }} ]
+  health: {{ path: /healthz }}
+  dependsOn: [ {{ kind: Data, name: messages-db }}, {{ kind: Data, name: cache }} ]"
+        ),
+        Some(t) => format!("没有关于 {t} 的说明。可查：App、Data、Credential、Route、Policy、samples。\n\n{OVERVIEW}"),
     }
 }
 
@@ -439,10 +526,12 @@ async fn handle(s: &Session, msg: &Value) -> Option<Value> {
             let name = msg["params"]["name"].as_str().unwrap_or_default();
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
             eprintln!("[fuheng mcp] {} 调用 {name}", s.user);
-            Ok(match call(s, name, args).await {
-                Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+            let res = call(s, name, args).await;
+            Ok(match res.as_ref().map(|t| admit_egress(&s.egress, s.egress_limit, name, t)) {
+                Ok(Err(refused)) => json!({ "content": [{ "type": "text", "text": refused }], "isError": true }),
+                Ok(Ok(())) => json!({ "content": [{ "type": "text", "text": res.as_ref().expect("已成功") }], "isError": false }),
                 // 工具层面的错误返回给模型看，带上能怎么改
-                Err(e) => json!({ "content": [{ "type": "text", "text": format!("出错：{}", brief(&e)) }], "isError": true }),
+                Err(e) => json!({ "content": [{ "type": "text", "text": format!("出错：{}", brief(e)) }], "isError": true }),
             })
         }
         _ if id.is_none() => return None, // 通知不回复
@@ -505,5 +594,23 @@ mod tests {
         assert!(catalog(Some("App")).contains("FUHENG_"));
         assert!(catalog(Some("data")).contains("data_class"));
         assert!(catalog(Some("xyz")).contains("没有关于"));
+        assert!(catalog(Some("samples")).contains(GUESTBOOK_IMAGE));
+    }
+
+    #[test]
+    fn egress_limit_per_session() {
+        use std::sync::atomic::AtomicU64;
+        let q = json!({ "type": "quota", "limits": { "externalHarnessEgressBytesPerSession": 100 } });
+        let loose = json!({ "type": "quota", "limits": { "externalHarnessEgressBytesPerSession": 1000 } });
+        assert_eq!(egress_limit([&q, &loose]), 100);
+        assert_eq!(egress_limit([&json!({ "type": "approval" })]), DEFAULT_EGRESS_BYTES);
+        let used = AtomicU64::new(0);
+        assert!(admit_egress(&used, 100, "status", &"x".repeat(60)).is_ok());
+        assert!(admit_egress(&used, 100, "catalog", &"x".repeat(500)).is_ok(), "目录不计入");
+        let e = admit_egress(&used, 100, "diagnose", &"x".repeat(60)).unwrap_err();
+        assert!(e.contains("上限") && e.contains("KN-03"), "{e}");
+        assert!(admit_egress(&used, 100, "status", &"x".repeat(40)).is_ok(), "被拒的那次不计入");
+        assert!(catalog(Some("data")).contains("protocol: redis"));
+        assert!(catalog(Some("policy")).contains("type: quota"));
     }
 }

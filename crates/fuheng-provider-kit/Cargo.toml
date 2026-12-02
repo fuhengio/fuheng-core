@@ -1,0 +1,33 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "fuheng-provider-kit"
+description = "写托管级能力包的公共部分：操作登记与续跑、幂等、生命周期接口的 gRPC 骨架、账号与集群的通用操作"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+postgres = ["dep:tokio-postgres"]
+
+[dependencies]
+fuheng-api.workspace = true
+fuheng-proto.workspace = true
+anyhow.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+prost-types.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres = { workspace = true, optional = true }
+tokio-stream = "0.1"
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

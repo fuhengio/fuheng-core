@@ -16,7 +16,7 @@ metadata:
   namespace: fuheng-system
 ---
 # 内核的权限：生成并执行计划，写入八个对象（经计划；准入策略只放行内核与集群管理员），
-# 管理 App 名下的 Deployment、Service，读写密钥库里的 Secret，读提供者登记表，建项目命名空间，只读 Pod
+# 管理 App 名下的 Deployment、Service，读写密钥库里的 Secret，读提供者登记表，建项目命名空间并配好隔离与配额，只读 Pod
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -40,7 +40,14 @@ rules:
     verbs: [get]
   - apiGroups: [""]
     resources: [namespaces]
-    verbs: [get, list, create, patch]
+    verbs: [get, list, watch, create, patch]
+  # 租户隔离：命名空间里的网络默认拒绝、默认资源与配额
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, watch, create, patch, update, delete]
+  - apiGroups: [""]
+    resources: [limitranges, resourcequotas]
+    verbs: [get, list, watch, create, patch, update, delete]
   - apiGroups: [""]
     resources: [serviceaccounts]
     verbs: [get]

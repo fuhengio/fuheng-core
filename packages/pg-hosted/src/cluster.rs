@@ -13,8 +13,8 @@ use k8s_openapi::{
     api::{
         apps::v1::{StatefulSet, StatefulSetSpec},
         core::v1::{
-            Container, ContainerPort, EnvVar, EnvVarSource, ExecAction, Namespace, PersistentVolumeClaim, PersistentVolumeClaimSpec,
-            PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretKeySelector, Service, ServicePort,
+            Container, ContainerPort, EnvVar, EnvVarSource, ExecAction, PersistentVolumeClaim, PersistentVolumeClaimSpec,
+            PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, SecretKeySelector, Service, ServicePort,
             ServiceSpec, VolumeMount, VolumeResourceRequirements,
         },
     },
@@ -25,10 +25,10 @@ use k8s_openapi::{
 };
 use kube::{
     Client,
-    api::{Api, DeleteParams, ListParams, Patch, PatchParams},
+    api::{Api, Patch, PatchParams},
 };
 
-use crate::store::OpError;
+use fuheng_provider_kit::{OpError, k8s};
 
 /// 默认的 PostgreSQL 镜像；私有化或离线部署时用环境变量 PG_IMAGE 指向内部镜像仓库
 pub const IMAGE: &str = "docker.io/library/postgres:17-alpine";
@@ -63,11 +63,6 @@ fn cluster_labels(c: &ClusterSpec) -> BTreeMap<String, String> {
     ])
 }
 
-fn random_password() -> String {
-    use rand::{Rng, distr::Alphanumeric};
-    rand::rng().sample_iter(&Alphanumeric).take(32).map(char::from).collect()
-}
-
 fn meta(c: &ClusterSpec, name: &str) -> ObjectMeta {
     ObjectMeta { name: Some(name.into()), namespace: Some(c.namespace.clone()), labels: Some(cluster_labels(c)), ..Default::default() }
 }
@@ -75,31 +70,9 @@ fn meta(c: &ClusterSpec, name: &str) -> ObjectMeta {
 /// 建好集群（已存在则保持），返回管理员口令
 pub async fn ensure(client: &Client, c: &ClusterSpec) -> Result<String, OpError> {
     let pp = PatchParams::apply(MANAGER).force();
-    // 命名空间通常已由内核建好；独立部署时兜底
-    let nss: Api<Namespace> = Api::all(client.clone());
-    if nss.get_opt(&c.namespace).await?.is_none() {
-        let ns = serde_json::json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": c.namespace } });
-        nss.patch(&c.namespace, &pp, &Patch::Apply(&ns)).await?;
-    }
-
-    let secrets: Api<Secret> = Api::namespaced(client.clone(), &c.namespace);
+    k8s::ensure_namespace(client, &c.namespace, MANAGER).await?;
     let admin_name = format!("{}-admin", c.name);
-    let password = match secrets.get_opt(&admin_name).await? {
-        Some(s) => s
-            .data
-            .and_then(|d| d.get("password").map(|b| String::from_utf8_lossy(&b.0).to_string()))
-            .ok_or_else(|| OpError::new(fuheng_proto::v0::error::Code::Internal, format!("{admin_name} 缺少 password")))?,
-        None => {
-            let pw = random_password();
-            let s = Secret {
-                metadata: meta(c, &admin_name),
-                string_data: Some(BTreeMap::from([("password".into(), pw.clone())])),
-                ..Default::default()
-            };
-            secrets.patch(&admin_name, &pp, &Patch::Apply(&s)).await?;
-            pw
-        }
-    };
+    let password = k8s::ensure_admin_secret(client, &c.namespace, &c.name, cluster_labels(c), MANAGER).await?;
 
     let sel = BTreeMap::from([(CLUSTER_LABEL.to_string(), c.name.clone())]);
     let svc = Service {
@@ -206,36 +179,7 @@ pub async fn ensure(client: &Client, c: &ClusterSpec) -> Result<String, OpError>
     Ok(password)
 }
 
-/// 读取 SecretMount 引用的账号：(username, password)
-pub async fn read_account(client: &Client, secret_ref: &str) -> Result<(String, String), OpError> {
-    use fuheng_proto::v0::error::Code;
-    let (ns, name) = fuheng_api::keystore::parse_secret_ref(secret_ref)
-        .ok_or_else(|| OpError::new(Code::InvalidArgument, format!("凭证引用格式不对：{secret_ref}")))?;
-    let s = Api::<Secret>::namespaced(client.clone(), ns)
-        .get_opt(name)
-        .await?
-        .ok_or_else(|| OpError::retryable(Code::PreconditionFailed, format!("找不到凭证 {secret_ref}")))?;
-    let data = s.data.unwrap_or_default();
-    let get = |k: &str| data.get(k).map(|b| String::from_utf8_lossy(&b.0).to_string()).filter(|v| !v.is_empty());
-    match (get("username"), get("password")) {
-        (Some(u), Some(p)) => Ok((u, p)),
-        _ => Err(OpError::new(Code::InvalidArgument, format!("凭证 {secret_ref} 必须含 username 和 password 两个键"))),
-    }
-}
-
 /// 移除独立集群的计算部分；keep_data 为 false 时连数据卷一起删除
 pub async fn remove(client: &Client, namespace: &str, name: &str, keep_data: bool) -> Result<(), OpError> {
-    let dp = DeleteParams::default();
-    let ignore404 = |r: Result<(), kube::Error>| match r {
-        Err(kube::Error::Api(s)) if s.code == 404 => Ok(()),
-        other => other,
-    };
-    ignore404(Api::<StatefulSet>::namespaced(client.clone(), namespace).delete(name, &dp).await.map(|_| ()))?;
-    ignore404(Api::<Service>::namespaced(client.clone(), namespace).delete(name, &dp).await.map(|_| ()))?;
-    if !keep_data {
-        ignore404(Api::<Secret>::namespaced(client.clone(), namespace).delete(&format!("{name}-admin"), &dp).await.map(|_| ()))?;
-        let pvcs: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
-        pvcs.delete_collection(&dp, &ListParams::default().labels(&format!("{CLUSTER_LABEL}={name}"))).await?;
-    }
-    Ok(())
+    k8s::remove_cluster(client, namespace, name, CLUSTER_LABEL, keep_data).await
 }

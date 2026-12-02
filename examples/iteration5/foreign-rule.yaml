@@ -1,0 +1,12 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 错误示例：globex 替别的两个租户声明放行规则，生成计划时被拒绝
+apiVersion: fuheng.dev/v0
+kind: Policy
+metadata: { name: meddle, tenant: globex }
+spec:
+  type: network
+  allow:
+    - from: { tenant: initech }
+      to: { tenant: acme }

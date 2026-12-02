@@ -17,10 +17,12 @@ use serde_json::Value;
 pub const DEFAULT_IMAGE: &str = concat!("fuheng/kernel:", env!("CARGO_PKG_VERSION"));
 pub const DEFAULT_PG_IMAGE: &str = concat!("fuheng/pg-hosted:", env!("CARGO_PKG_VERSION"));
 pub const DEFAULT_GATEWAY_IMAGE: &str = concat!("fuheng/gateway:", env!("CARGO_PKG_VERSION"));
+pub const DEFAULT_KV_IMAGE: &str = concat!("fuheng/kv-hosted:", env!("CARGO_PKG_VERSION"));
 
 pub struct Images {
     pub kernel: String,
     pub pg: String,
+    pub kv: String,
     pub gateway: String,
     /// 平台分配子域名用的基础域名
     pub base_domain: String,
@@ -45,7 +47,10 @@ const GATEWAY_MANIFEST: &str = include_str!("../../../deploy/gateway.yaml");
 const ADMISSION_MANIFEST: &str = include_str!("../../../deploy/admission.yaml");
 /// 参考能力包：(名称, 清单, 镜像占位符)。每个包用自己的字段管理者写入，
 /// 这样各包往共用的登记表 ConfigMap 里写各自的键时互不覆盖
-const PACKAGES: &[(&str, &str, &str)] = &[("pg-hosted", include_str!("../../../deploy/packages/pg-hosted.yaml"), "PG_HOSTED_IMAGE")];
+const PACKAGES: &[(&str, &str, &str)] = &[
+    ("pg-hosted", include_str!("../../../deploy/packages/pg-hosted.yaml"), "PG_HOSTED_IMAGE"),
+    ("kv-hosted", include_str!("../../../deploy/packages/kv-hosted.yaml"), "KV_HOSTED_IMAGE"),
+];
 
 /// 清单里出现的资源种类：(apiVersion, kind) → (复数, 是否属于命名空间)
 fn resource_of(api_version: &str, kind: &str) -> Result<(ApiResource, bool)> {
@@ -163,8 +168,9 @@ pub async fn install(client: &Client, images: &Images, crds_only: bool, no_packa
     }
     if !no_packages {
         for (name, text, placeholder) in PACKAGES {
-            println!("安装参考能力包 {name}（镜像 {}）", images.pg);
-            for d in docs(&text.replace(placeholder, &images.pg))? {
+            let image = if *name == "kv-hosted" { &images.kv } else { &images.pg };
+            println!("安装参考能力包 {name}（镜像 {image}）");
+            for d in docs(&text.replace(placeholder, image))? {
                 println!("  {}", apply(client, &d, &format!("fuheng-install-{name}")).await?);
             }
             wait_deployment(client, name).await?;

@@ -1,0 +1,24 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "kv-hosted"
+description = "缓存托管级参考能力包：用 Valkey（兼容 Redis 协议）按契约生命周期接口提供 data.kv/redis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+fuheng-api.workspace = true
+fuheng-proto.workspace = true
+fuheng-provider-kit.workspace = true
+anyhow.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
+tonic.workspace = true
+tracing.workspace = true

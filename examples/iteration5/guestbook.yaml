@@ -1,0 +1,27 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 示例留言板：留言存在 PostgreSQL，首页访问次数用缓存计数，经 HTTPS 访问
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: messages-db, tenant: acme, project: board, env: dev }
+spec: { model: relational, protocol: postgres, data_class: internal }
+---
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: counter, tenant: acme, project: board, env: dev }
+spec: { model: kv, protocol: redis, data_class: internal }
+---
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: guestbook, tenant: acme, project: board, env: dev }
+spec:
+  source: { type: image, image: "docker.io/fuheng/guestbook:0.1.0-dev" }
+  ports: [ { name: http, port: 8080 } ]
+  health: { path: /healthz }
+  dependsOn: [ { kind: Data, name: messages-db }, { kind: Data, name: counter } ]
+---
+apiVersion: fuheng.dev/v0
+kind: Route
+metadata: { name: guestbook, tenant: acme, project: board, env: dev }
+spec: { type: http, target: { app: guestbook, port: http }, http: { tls: { mode: auto } } }

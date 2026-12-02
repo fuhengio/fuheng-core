@@ -13,18 +13,12 @@ publish.workspace = true
 [dependencies]
 fuheng-api.workspace = true
 fuheng-proto.workspace = true
+fuheng-provider-kit = { workspace = true, features = ["postgres"] }
 anyhow.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
-prost-types.workspace = true
-rand.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
-tokio-stream = "0.1"
 tonic.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
