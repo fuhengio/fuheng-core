@@ -132,7 +132,7 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>, https: bool, peer
     }
     let started = std::time::Instant::now();
     let res = state.client.request(req).await;
-    state.fair.record(started.elapsed());
+    state.fair.record(&entry.tenant, started.elapsed());
     match res {
         Ok(resp) => Ok(resp.map(|b| b.boxed())),
         Err(e) => {

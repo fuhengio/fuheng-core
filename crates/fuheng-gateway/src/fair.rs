@@ -4,9 +4,10 @@
 //! 按租户公平分配网关（H5）。
 //!
 //! 网关的瓶颈是 CPU（TLS 加解密、转发），并发数卡不住。这里按"速率"自适应分配：
-//! - 每 250 毫秒统计一次：各租户的请求速率，以及转发到后端的平均耗时。
-//! - 平均耗时明显高于基线（网关所在机器的 CPU 已经吃紧）时，速率超过平均份额的租户被限速，
-//!   每次降到当前速率的七成；不吃紧时逐步放开，直到取消限速。
+//! - 每 250 毫秒统计一次：各租户的请求速率，以及各租户转发到后端的耗时（每个租户各有基线）。
+//! - 站在用量不超过平均份额的租户（"安静的"）一边判断：它们之中有谁的耗时明显高于自己的基线，
+//!   就说明机器已经吃紧、而且伤到了别人，这时速率超过平均份额的租户被限速，每次降到当前速率的七成；
+//!   不吃紧时逐步放开，直到取消限速。被压的租户自己变慢不算：那是它自己的事。
 //! - 被限速租户的请求在网关排队，平滑放行；等太久返回 503。排队时这条连接上不再读新的请求，
 //!   被压的租户的 TLS 开销随之下降。
 //! - 只有一个租户在用时不限速：没有别人需要保护。
@@ -34,7 +35,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             tick: Duration::from_millis(250),
-            factor: 2.0,
+            factor: 1.5,
             min_excess: Duration::from_millis(2),
             max_wait: Duration::from_secs(2),
             min_rate: 5.0,
@@ -67,16 +68,17 @@ struct Tenant {
     limit: Option<f64>,
     tokens: f64,
     refilled: Option<Instant>,
+    /// 本周期转发耗时之和与次数；平滑后的耗时与基线（秒）
+    lat_sum: f64,
+    lat_n: u64,
+    lat: Option<f64>,
+    /// 基线：遇到更低的立即跟上，平时缓慢上浮，适应后端本身变慢
+    baseline: Option<f64>,
 }
 
 #[derive(Debug)]
 struct State {
     tenants: HashMap<String, Tenant>,
-    /// 本周期转发耗时之和与次数
-    lat_sum: f64,
-    lat_n: u64,
-    /// 基线耗时（秒）：遇到更低的立即跟上，平时缓慢上浮，适应后端本身变慢
-    baseline: Option<f64>,
     last_tick: Instant,
 }
 
@@ -94,10 +96,7 @@ pub struct Tick {
 
 impl Fairness {
     pub fn new(cfg: Config) -> Fairness {
-        Fairness {
-            cfg,
-            st: Mutex::new(State { tenants: HashMap::new(), lat_sum: 0.0, lat_n: 0, baseline: None, last_tick: Instant::now() }),
-        }
+        Fairness { cfg, st: Mutex::new(State { tenants: HashMap::new(), last_tick: Instant::now() }) }
     }
 
     pub fn config(&self) -> &Config {
@@ -142,10 +141,11 @@ impl Fairness {
     }
 
     /// 记一次转发耗时（不含排队）
-    pub fn record(&self, latency: Duration) {
+    pub fn record(&self, tenant: &str, latency: Duration) {
         let mut st = self.st.lock().expect("公平分配状态");
-        st.lat_sum += latency.as_secs_f64();
-        st.lat_n += 1;
+        let t = st.tenants.entry(tenant.to_string()).or_default();
+        t.lat_sum += latency.as_secs_f64();
+        t.lat_n += 1;
     }
 
     /// 周期性调整
@@ -159,21 +159,27 @@ impl Fairness {
             t.demand = if t.demand == 0.0 { d } else { t.demand * 0.5 + d * 0.5 };
             t.count = 0;
             t.arrived = 0;
+            if t.lat_n > 0 {
+                let avg = t.lat_sum / t.lat_n as f64;
+                let lat = t.lat.map_or(avg, |l| l * 0.5 + avg * 0.5);
+                t.lat = Some(lat);
+                t.baseline = Some(match t.baseline {
+                    Some(b) if lat >= b => b + (lat - b) * 0.002,
+                    _ => lat,
+                });
+            }
+            t.lat_sum = 0.0;
+            t.lat_n = 0;
         }
         // 长时间没有请求的租户不再统计
         st.tenants.retain(|_, t| t.demand > 0.01 || t.limit.is_some());
-        let avg = (st.lat_n > 0).then(|| st.lat_sum / st.lat_n as f64);
-        st.lat_sum = 0.0;
-        st.lat_n = 0;
-        let Some(avg) = avg else { return Tick::default() };
-        let base = match st.baseline {
-            Some(b) if avg >= b => b + (avg - b) * 0.002,
-            _ => avg,
-        };
-        st.baseline = Some(base);
-        let saturated = avg > base * self.cfg.factor && avg - base > self.cfg.min_excess.as_secs_f64();
         let active: Vec<f64> = st.tenants.values().map(|t| t.rate).filter(|r| *r > 0.5).collect();
         let fair = active.iter().sum::<f64>() / active.len().max(1) as f64;
+        // 站在安静的租户一边判断吃紧：它们之中有谁明显比自己的基线慢
+        let (factor, excess) = (self.cfg.factor, self.cfg.min_excess.as_secs_f64());
+        let saturated = st.tenants.values().any(|t| {
+            t.rate > 0.5 && t.rate <= fair * 1.2 && matches!((t.lat, t.baseline), (Some(l), Some(b)) if l > b * factor && l - b > excess)
+        });
         let mut out = Tick { saturated, limited: vec![] };
         let min_rate = self.cfg.min_rate;
         for (name, t) in st.tenants.iter_mut() {
@@ -199,15 +205,21 @@ impl Fairness {
 mod tests {
     use super::*;
 
-    /// 模拟一个周期：各租户按给定速率请求（被限速时只放行能放行的），后端耗时为 lat
+    /// 模拟一个周期：各租户按给定速率请求（被限速时只放行能放行的），后端耗时为 lat（毫秒，所有租户相同）
     fn run(f: &Fairness, now: &mut Instant, rates: &[(&str, f64)], lat_ms: f64) -> Tick {
+        let lats: Vec<(&str, f64, f64)> = rates.iter().map(|(n, r)| (*n, *r, lat_ms)).collect();
+        run_each(f, now, &lats)
+    }
+
+    /// 同上，但每个租户的后端耗时各不相同：(租户, 速率, 耗时毫秒)
+    fn run_each(f: &Fairness, now: &mut Instant, rates: &[(&str, f64, f64)]) -> Tick {
         let step = f.config().tick;
-        for (name, rate) in rates {
+        for (name, rate, lat_ms) in rates {
             let n = (rate * step.as_secs_f64()).round() as u64;
             for i in 0..n {
                 let at = *now + step.mul_f64(i as f64 / n.max(1) as f64);
                 if f.try_admit(name, at, true).is_ok() {
-                    f.record(Duration::from_secs_f64(lat_ms / 1000.0));
+                    f.record(name, Duration::from_secs_f64(lat_ms / 1000.0));
                 }
             }
         }
@@ -274,5 +286,23 @@ mod tests {
         while f.try_admit("b", at, false).is_ok() {}
         let wait = f.try_admit("b", at, false).unwrap_err();
         assert!(wait <= Duration::from_millis(250), "{wait:?}");
+    }
+
+    #[test]
+    fn heavy_tenant_slowing_itself_down_is_not_saturation() {
+        let f = Fairness::new(Config::default());
+        let mut now = Instant::now();
+        for _ in 0..8 {
+            run_each(&f, &mut now, &[("quiet", 10.0, 3.0), ("noisy", 400.0, 3.0)]);
+        }
+        // 只有嘈杂租户自己的后端变慢，安静租户不受影响：不限速
+        for _ in 0..4 {
+            let t = run_each(&f, &mut now, &[("quiet", 10.0, 3.0), ("noisy", 400.0, 40.0)]);
+            assert!(!t.saturated && t.limited.is_empty(), "{t:?}");
+        }
+        // 安静租户变慢：限速超出份额的嘈杂租户
+        let t = run_each(&f, &mut now, &[("quiet", 10.0, 12.0), ("noisy", 400.0, 40.0)]);
+        assert!(t.saturated);
+        assert_eq!(t.limited.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["noisy"]);
     }
 }
