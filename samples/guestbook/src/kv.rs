@@ -97,8 +97,8 @@ mod tests {
 
     #[test]
     fn parses_urls() {
-        let t = parse("redis://u_1:p%40ss@kv-1.ns.svc:6379/0").unwrap();
-        assert_eq!((t.host.as_str(), t.port), ("kv-1.ns.svc", 6379));
+        let t = parse("redis://u_1:p%40ss@cache.internal:6379/0").unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("cache.internal", 6379));
         assert_eq!((t.user.as_deref(), t.password.as_deref()), (Some("u_1"), Some("p@ss")));
         let t = parse("redis://h").unwrap();
         assert_eq!((t.host.as_str(), t.port, t.password), ("h", 6379, None));
