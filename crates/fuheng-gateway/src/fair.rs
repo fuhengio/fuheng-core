@@ -11,6 +11,9 @@
 //! - 被限速租户的请求在网关排队，平滑放行；等太久返回 503。排队时这条连接上不再读新的请求，
 //!   被压的租户的 TLS 开销随之下降。
 //! - 只有一个租户在用时不限速：没有别人需要保护。
+//! - 每个租户都有保底速率（默认每秒 50 次）：不超过保底的租户从不被限速，限速也不会低于保底。
+//! - 只看本周期有请求的租户：停下来的租户耗时清空，不参与份额和吃紧的判断
+//!   （否则刚停压的租户残留的高耗时会被当成"安静租户变慢"，误把真正安静的租户限速，2026-12-02 云上测量时发现）
 
 use std::{
     collections::HashMap,
@@ -27,7 +30,7 @@ pub struct Config {
     pub min_excess: Duration,
     /// 被限速的请求最多排队多久
     pub max_wait: Duration,
-    /// 限速的下限（次/秒），不至于把一个租户完全饿死
+    /// 每个租户的保底速率（次/秒）：不超过它的租户不被限速，限速也不低于它
     pub min_rate: f64,
 }
 
@@ -38,7 +41,7 @@ impl Default for Config {
             factor: 1.5,
             min_excess: Duration::from_millis(2),
             max_wait: Duration::from_secs(2),
-            min_rate: 5.0,
+            min_rate: 50.0,
         }
     }
 }
@@ -167,13 +170,17 @@ impl Fairness {
                     Some(b) if lat >= b => b + (lat - b) * 0.002,
                     _ => lat,
                 });
+            } else {
+                // 本周期没有请求：耗时清空，不拿旧值判断
+                t.lat = None;
             }
             t.lat_sum = 0.0;
             t.lat_n = 0;
         }
         // 长时间没有请求的租户不再统计
         st.tenants.retain(|_, t| t.demand > 0.01 || t.limit.is_some());
-        let active: Vec<f64> = st.tenants.values().map(|t| t.rate).filter(|r| *r > 0.5).collect();
+        // 只看本周期有请求的租户
+        let active: Vec<f64> = st.tenants.values().filter(|t| t.lat.is_some()).map(|t| t.rate).filter(|r| *r > 0.5).collect();
         let fair = active.iter().sum::<f64>() / active.len().max(1) as f64;
         // 站在安静的租户一边判断吃紧：它们之中有谁明显比自己的基线慢
         let (factor, excess) = (self.cfg.factor, self.cfg.min_excess.as_secs_f64());
@@ -183,7 +190,7 @@ impl Fairness {
         let mut out = Tick { saturated, limited: vec![] };
         let min_rate = self.cfg.min_rate;
         for (name, t) in st.tenants.iter_mut() {
-            if saturated && active.len() >= 2 && t.rate > fair * 1.2 {
+            if saturated && active.len() >= 2 && t.rate > fair * 1.2 && t.rate > min_rate {
                 // 吃紧：超出平均份额的租户降到当前速率的七成
                 let cur = t.limit.unwrap_or(t.rate).min(t.rate.max(min_rate));
                 t.limit = Some((cur * 0.7).max(min_rate));
@@ -278,8 +285,8 @@ mod tests {
         }
         let st = f.st.lock().unwrap();
         let l = st.tenants["b"].limit.unwrap();
-        // 持续吃紧时收到接近平均份额（另一个租户每秒 10 次），且不低于下限
-        assert!((5.0..=20.0).contains(&l), "限速应在下限与平均份额之间：{l}");
+        // 持续吃紧时一路收紧，停在保底速率（每秒 50 次）上，不再往下
+        assert!((50.0..=55.0).contains(&l), "限速应停在保底速率：{l}");
         drop(st);
         // 令牌用完后，下一次要等约 1/限速 秒
         let at = now + Duration::from_secs(1);
@@ -304,5 +311,37 @@ mod tests {
         let t = run_each(&f, &mut now, &[("quiet", 10.0, 12.0), ("noisy", 400.0, 40.0)]);
         assert!(t.saturated);
         assert_eq!(t.limited.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["noisy"]);
+    }
+
+    #[test]
+    fn quiet_tenant_is_not_throttled_after_noisy_one_stops() {
+        let f = Fairness::new(Config::default());
+        let mut now = Instant::now();
+        for _ in 0..8 {
+            run_each(&f, &mut now, &[("quiet", 10.0, 3.0), ("noisy", 400.0, 3.0)]);
+        }
+        // 压力：两边都变慢，嘈杂租户被限速
+        for _ in 0..8 {
+            run_each(&f, &mut now, &[("quiet", 10.0, 12.0), ("noisy", 400.0, 40.0)]);
+        }
+        // 嘈杂租户停下：安静租户在任何时候都不能被限速
+        for i in 0..40 {
+            let lat = if i < 4 { 12.0 } else { 3.0 };
+            let t = run_each(&f, &mut now, &[("quiet", 10.0, lat)]);
+            assert!(t.limited.iter().all(|(n, _)| n != "quiet"), "第 {i} 个周期误限了安静租户：{t:?}");
+        }
+    }
+
+    #[test]
+    fn tenants_under_the_floor_are_never_throttled() {
+        let f = Fairness::new(Config::default());
+        let mut now = Instant::now();
+        for _ in 0..8 {
+            run_each(&f, &mut now, &[("a", 10.0, 3.0), ("b", 40.0, 3.0)]);
+        }
+        for _ in 0..8 {
+            let t = run_each(&f, &mut now, &[("a", 10.0, 12.0), ("b", 40.0, 12.0)]);
+            assert!(t.limited.is_empty(), "保底以内不限速：{t:?}");
+        }
     }
 }
