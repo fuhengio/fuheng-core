@@ -76,6 +76,7 @@ $FH delete app web -t acme -p shop -e dev --approve --wait --timeout 120
 for i in $(seq 1 60); do kubectl -n $NS get deploy web >/dev/null 2>&1 || break; sleep 1; done
 check "Deployment 与 Service 随 App 删除" "! kubectl -n $NS get deploy web >/dev/null 2>&1 && ! kubectl -n $NS get svc web >/dev/null 2>&1"
 check "内核没有因删除报错（无 NotFound 告警）" "! kubectl -n fuheng-system logs $KPOD | grep -q -E 'WARN|ERROR'"
+kubectl -n fuheng-system logs $KPOD | grep -E 'WARN|ERROR' | sed 's/^/    内核告警：/' | head -10
 check "另一个租户的应用不受影响" "[ \"\$(kubectl -n f-globex-shop-dev get app web -o jsonpath='{.status.phase}')\" = Running ]"
 
 step "9. 内核资源占用"

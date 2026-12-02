@@ -50,6 +50,10 @@ if [ $rc -ne 0 ]; then
   kubectl get pods -A -o wide | grep -E 'f-acme|fuheng-system'
   kubectl -n f-acme describe pod pg-shared-0 2>&1 | tail -25
   kubectl -n f-acme logs pg-shared-0 --tail=30 2>&1
+  kubectl -n f-acme logs pg-shared-0 --previous --tail=30 2>&1
+  # 容器没有任何输出却占满 CPU 时，看清是哪个进程在转、句柄上限是多少
+  kubectl -n f-acme exec pg-shared-0 -- sh -c 'uname -r; ulimit -n; ps -o pid,stat,time,args' 2>&1
+  uname -a; cat /etc/os-release 2>/dev/null | grep PRETTY
   kubectl -n fuheng-system logs deploy/pg-hosted --tail=30 2>&1
   kubectl get pvc -A 2>&1 | grep -E 'f-acme|NAME'
   echo "---- 诊断结束 ----"
