@@ -83,9 +83,12 @@ spec:
           env:
             - name: RUST_LOG
               value: info,kube=warn,kube_client::client::builder=off
-            - name: TENANT_MAX_INFLIGHT
-              value: "16"
-          # 平台入口：CPU 请求给足，业务压满时网关仍能拿到份额（H5）；每个租户同时转发的请求有上限
+            # 按租户公平分配：转发耗时超过基线的倍数视为吃紧；被限速的请求最多排队的毫秒数
+            - name: FAIR_LATENCY_FACTOR
+              value: "2"
+            - name: FAIR_MAX_WAIT_MS
+              value: "2000"
+          # 平台入口：CPU 请求给足，业务压满时网关仍能拿到份额（H5）
           resources:
             requests:
               cpu: 200m

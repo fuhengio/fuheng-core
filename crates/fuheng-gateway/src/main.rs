@@ -6,6 +6,7 @@
 //! 监听 HTTP 与 HTTPS，按 Route 的 status（内核解析好的域名、后端、证书）转发到集群内的服务；
 //! HTTPS 按域名（SNI）选证书；启用 TLS 的入口把 HTTP 请求重定向到 HTTPS；按入口限流。
 
+mod fair;
 mod table;
 
 use std::{
@@ -65,38 +66,7 @@ struct State {
     table: RwLock<Arc<Table>>,
     certs: Arc<Certs>,
     client: HttpClient<HttpConnector, Incoming>,
-    fair: Fair,
-}
-
-/// 按租户分配网关的并发（H5）：每个租户同时转发的请求有上限，超出的排队等待，
-/// 等太久返回 503。排队时这条连接上不再读新的请求，被压的租户的 TLS 解密等开销也随之受限，
-/// 一个租户压满网关时，别的租户仍有自己的份额
-struct Fair {
-    per_tenant: usize,
-    wait: Duration,
-    slots: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
-}
-
-impl Fair {
-    fn from_env() -> Fair {
-        let num = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        Fair {
-            per_tenant: num("TENANT_MAX_INFLIGHT", 16) as usize,
-            wait: Duration::from_millis(num("TENANT_QUEUE_WAIT_MS", 10_000)),
-            slots: Default::default(),
-        }
-    }
-
-    async fn enter(&self, tenant: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let sem = self
-            .slots
-            .lock()
-            .expect("租户并发表")
-            .entry(tenant.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(self.per_tenant)))
-            .clone();
-        tokio::time::timeout(self.wait, sem.acquire_owned()).await.ok()?.ok()
-    }
+    fair: fair::Fairness,
 }
 
 fn text(status: StatusCode, msg: &str) -> Response<Body> {
@@ -137,10 +107,10 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>, https: bool, peer
     if entry.limiter.as_ref().is_some_and(|l| !l.allow()) {
         return Ok(text(StatusCode::TOO_MANY_REQUESTS, "请求过于频繁，请稍后再试\n"));
     }
-    // 拿到本租户的并发份额才转发；持有到后端返回响应头为止
-    let Some(_slot) = state.fair.enter(&entry.tenant).await else {
+    // 按租户公平分配：网关吃紧时，超出份额的租户排队（H5）
+    if !state.fair.admit(&entry.tenant).await {
         return Ok(text(StatusCode::SERVICE_UNAVAILABLE, "该应用当前请求过多，请稍后再试\n"));
-    };
+    }
     let Ok(uri) = format!("http://{}{path_q}", entry.backend).parse() else {
         return Ok(text(StatusCode::BAD_REQUEST, "请求地址不合法\n"));
     };
@@ -160,7 +130,10 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>, https: bool, peer
     if let Ok(v) = HeaderValue::from_str(&host) {
         h.insert("x-forwarded-host", v);
     }
-    match state.client.request(req).await {
+    let started = std::time::Instant::now();
+    let res = state.client.request(req).await;
+    state.fair.record(started.elapsed());
+    match res {
         Ok(resp) => Ok(resp.map(|b| b.boxed())),
         Err(e) => {
             warn!(route = %entry.route, backend = %entry.backend, error = %e, "后端不可达");
@@ -257,7 +230,22 @@ async fn main() -> Result<()> {
         table: RwLock::new(Arc::new(Table::default())),
         certs: certs.clone(),
         client: HttpClient::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build_http(),
-        fair: Fair::from_env(),
+        fair: fair::Fairness::new(fair::Config::from_env()),
+    });
+    // 周期性统计各租户速率与转发耗时，吃紧时给超出份额的租户限速
+    let ticker = state.clone();
+    tokio::spawn(async move {
+        let mut iv = tokio::time::interval(ticker.fair.config().tick);
+        let mut last = Vec::new();
+        loop {
+            iv.tick().await;
+            let t = ticker.fair.tick(std::time::Instant::now());
+            let now: Vec<String> = t.limited.iter().map(|(n, _)| n.clone()).collect();
+            if now != last {
+                info!(saturated = t.saturated, limited = ?t.limited, "按租户限速变化");
+                last = now;
+            }
+        }
     });
     let mut cfg = ServerConfig::builder().with_no_client_auth().with_cert_resolver(certs);
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
