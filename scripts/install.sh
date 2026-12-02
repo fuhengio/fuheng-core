@@ -46,11 +46,11 @@ esac
 CPUS=$(nproc)
 MEM_MB=$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo)
 say "系统：${PRETTY_NAME:-Linux}，${CPUS} 核，内存 ${MEM_MB} MB"
-# 2 核 4GB 的云主机实际可用内存约 3.6GB
+# 云主机报告的可用内存约为标称的 88%：4GB 约 3.6GB，8GB 约 7.2GB
 if [ "$CPUS" -lt 2 ] || [ "$MEM_MB" -lt 3400 ]; then
   die "至少需要 2 核、4GB 内存（微型档），当前 ${CPUS} 核、${MEM_MB} MB"
 fi
-TIER=微型; [ "$CPUS" -ge 4 ] && [ "$MEM_MB" -ge 7400 ] && TIER=小型
+TIER=微型; [ "$CPUS" -ge 4 ] && [ "$MEM_MB" -ge 7000 ] && TIER=小型
 say "规格档位：$TIER"
 for p in 80 443; do
   if ss -ltnH "sport = :$p" 2>/dev/null | grep -q . && ! pgrep -x fuheng-gateway >/dev/null; then
