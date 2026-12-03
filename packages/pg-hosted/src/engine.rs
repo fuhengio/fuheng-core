@@ -94,7 +94,14 @@ impl Engine for Postgres {
         };
         let admin_pw = cluster::ensure(&kit.client, &spec).await?;
         kit.step(op, "cluster").await;
-        let admin = sql::wait_admin(&p.host(), &admin_pw, INSTALL_TIMEOUT).await?;
+        // 等就绪期间顺带换掉停在旧版本、起不来的 Pod，否则改回正确规格的回滚也会卡住
+        let admin = fuheng_provider_kit::k8s::wait_replacing_stuck(
+            &kit.client,
+            &p.namespace,
+            &p.cluster,
+            sql::wait_admin(&p.host(), &admin_pw, INSTALL_TIMEOUT),
+        )
+        .await?;
         kit.step(op, "ready").await;
         sql::ensure_role_and_db(&admin, &p.username, password, &p.database).await?;
         kit.step(op, "database").await;

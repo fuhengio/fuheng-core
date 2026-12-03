@@ -32,6 +32,10 @@ pub struct Item {
     pub normalized: Option<Value>,
     /// 集群里现有的对象
     pub previous: Option<Value>,
+    /// 计划生成时查到的、人需要知道的影响（如删除时仍依赖它的对象）
+    pub notes: Vec<String>,
+    /// 租户级对象（如凭证）的改动会波及的环境：(环境, 在用的对象)。审批按其中最严的环境判定
+    pub reaches: Vec<(String, String)>,
 }
 
 impl Item {
@@ -104,21 +108,159 @@ pub fn effective_approval(reg: &Registry, class_id: &str, class_approval: &str, 
     }
 }
 
-fn changed_fields(prev: &Value, new: &Value) -> Vec<String> {
-    let keys: BTreeSet<&String> = prev.as_object().into_iter().chain(new.as_object()).flat_map(|o| o.keys()).collect();
-    keys.into_iter().filter(|k| prev.get(*k) != new.get(*k)).cloned().collect()
+/// 字段值的简短写法：字符串不加引号，其余用紧凑的 JSON；过长时截断
+fn show_value(v: Option<&Value>) -> String {
+    const MAX: usize = 300;
+    let s = match v {
+        None | Some(Value::Null) => "（无）".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    if s.chars().count() > MAX { format!("{}…", s.chars().take(MAX).collect::<String>()) } else { s }
+}
+
+/// 逐字段的差异（叶子路径，如 source.image），数组整体比较。审批页据此列出"从什么改成什么"
+fn field_diff(prev: &Value, new: &Value, path: &str, out: &mut Vec<(String, Option<Value>, Option<Value>)>) {
+    match (prev, new) {
+        (Value::Object(a), Value::Object(b)) => {
+            let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            for k in keys {
+                let p = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                match (a.get(k), b.get(k)) {
+                    (Some(x), Some(y)) if x == y => {}
+                    (Some(x), Some(y)) => field_diff(x, y, &p, out),
+                    (x, y) => out.push((p, x.cloned(), y.cloned())),
+                }
+            }
+        }
+        (a, b) if a != b => out.push((path.to_string(), Some(a.clone()), Some(b.clone()))),
+        _ => {}
+    }
+}
+
+/// 镜像标签里的版本号（1.27-alpine → [1, 27]）；不是数字开头的标签返回空
+fn tag_version(image: &str) -> Vec<u64> {
+    let image = image.split('@').next().unwrap_or(image);
+    let Some((_, tag)) = image.rsplit_once(':') else { return Vec::new() };
+    if tag.contains('/') {
+        return Vec::new();
+    }
+    tag.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map_while(|p| p.parse::<u64>().ok())
+        .collect()
+}
+
+fn lower(a: &[u64], b: &[u64]) -> bool {
+    !a.is_empty() && !b.is_empty() && b < a
+}
+
+/// 需要人特别留意的变化：降级、换实例、去掉加密、可能中断服务、放宽审批等
+fn warnings(kind: &str, prev: &Value, new: &Value) -> Vec<String> {
+    let mut w = Vec::new();
+    let s = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_str).map(String::from);
+    match kind {
+        "App" => {
+            if let (Some(a), Some(b)) = (s(prev, "/source/image"), s(new, "/source/image"))
+                && lower(&tag_version(&a), &tag_version(&b))
+            {
+                w.push(format!("镜像版本降低（{a} → {b}）"));
+            }
+            let min = new.pointer("/replicas/min").and_then(Value::as_i64);
+            if min == Some(0) && new.pointer("/scaleToZero").is_none_or(|z| z == &Value::Bool(false)) {
+                w.push("副本下限为 0 且没有开启缩容到零：应用可能被缩到 0 个副本，服务将中断".into());
+            }
+            if prev.get("source").and_then(|x| x.get("command")) != new.get("source").and_then(|x| x.get("command"))
+                && !prev.is_null()
+            {
+                w.push("启动命令变了：平台看不懂命令内容，请核对新命令不会破坏数据".into());
+            }
+            if prev.get("init") != new.get("init") && new.get("init").is_some() {
+                w.push("初始化任务变了：平台看不懂命令内容，请核对不会破坏数据".into());
+            }
+        }
+        "Data" => {
+            for f in ["instance", "protocol", "model"] {
+                if !prev.is_null() && prev.get(f) != new.get(f) {
+                    w.push(format!("{f} 变了：会新建一个实例并让应用改连它，现有数据不会自动迁移"));
+                }
+            }
+            if let (Some(a), Some(b)) = (s(prev, "/engine/version"), s(new, "/engine/version"))
+                && lower(&tag_version(&format!("x:{a}")), &tag_version(&format!("x:{b}")))
+            {
+                w.push(format!("引擎版本降低（{a} → {b}）：现有数据目录可能无法被旧版本读取"));
+            }
+            let rank = |c: Option<String>| match c.as_deref() {
+                Some("public") => 0,
+                Some("internal") => 1,
+                Some("confidential") => 2,
+                Some("personal") => 3,
+                _ => 1,
+            };
+            if !prev.is_null() && rank(s(new, "/data_class")) < rank(s(prev, "/data_class")) {
+                w.push("数据分级降低：日志、诊断信息的脱敏和模型路由会随之放宽".into());
+            }
+        }
+        "Route" => {
+            if s(new, "/http/tls/mode").as_deref() == Some("none") && s(prev, "/http/tls/mode").as_deref() != Some("none") {
+                w.push("入口将以明文 HTTP 对外，不再加密".into());
+            }
+        }
+        "Policy" => {
+            if s(new, "/type").as_deref() == Some("network") {
+                w.push("网络放行规则：请核对放行范围（未写 project、ports 时是整个租户、全部端口，包括租户里的共用数据库）".into());
+            }
+            if s(new, "/type").as_deref() == Some("quota") && !prev.is_null() {
+                w.push("配额变化：见上面的新旧值".into());
+            }
+        }
+        _ => {}
+    }
+    w
+}
+
+fn op_zh(op: &str) -> &'static str {
+    match op {
+        "create" => "新建",
+        "update" => "修改",
+        _ => "删除",
+    }
 }
 
 fn summary(i: &Item) -> String {
-    match i.op {
-        "create" => format!("新建 {} {}", i.kind, i.name),
+    let base = match i.op {
+        "create" => {
+            let mut s = format!("新建 {} {}", i.kind, i.name);
+            let w = warnings(&i.kind, &Value::Null, &i.spec());
+            if !w.is_empty() {
+                s.push_str(&format!("。⚠ {}", w.join("；⚠ ")));
+            }
+            s
+        }
         "update" => {
-            let f = changed_fields(&i.previous.as_ref().map(|p| p["spec"].clone()).unwrap_or_default(), &i.spec());
-            format!("修改 {} {}：{}", i.kind, i.name, if f.is_empty() { "元数据".into() } else { f.join("、") })
+            let prev = i.previous.as_ref().map(|p| p["spec"].clone()).unwrap_or_default();
+            let new = i.spec();
+            let mut d = Vec::new();
+            field_diff(&prev, &new, "", &mut d);
+            let detail = if d.is_empty() {
+                "元数据".into()
+            } else {
+                d.iter().map(|(p, a, b)| format!("{p} 由 {} 改为 {}", show_value(a.as_ref()), show_value(b.as_ref()))).collect::<Vec<_>>().join("；")
+            };
+            let mut s = format!("修改 {} {}：{detail}", i.kind, i.name);
+            let w = warnings(&i.kind, &prev, &new);
+            if !w.is_empty() {
+                s.push_str(&format!("。⚠ {}", w.join("；⚠ ")));
+            }
+            s
         }
         _ if i.kind == "Data" => format!("删除 Data {}（释放实例，保留数据）", i.name),
+        _ if i.kind == "Credential" => format!("删除 Credential {}（不可回滚：密钥值删除后无法恢复）", i.name),
         _ => format!("删除 {} {}", i.kind, i.name),
-    }
+    };
+    if i.notes.is_empty() { base } else { format!("{base}。⚠ {}", i.notes.join("；⚠ ")) }
 }
 
 /// 解析 CPU（"2"、"0.5"、"500m"）为核数
@@ -178,11 +320,22 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
     let mut score = inp.recent_auto_score;
     let mut irreversible = false;
     let mut downtime = BTreeSet::new();
+    let mut attention = Vec::new();
+    let mut must_human: Vec<String> = Vec::new();
+    let mut reached: Vec<String> = Vec::new();
     let (mut cpu, mut mem) = (0.0, 0.0);
 
     for (n, i) in items.iter().enumerate() {
         let class = reg.class_for(&i.kind, i.op, &i.spec());
-        let eff = effective_approval(reg, &class.id, &class.approval, &approval_env, &inp.rules);
+        let mut eff = effective_approval(reg, &class.id, &class.approval, &approval_env, &inp.rules);
+        // 租户级对象被别的环境在用：按那些环境里最严的判定，不能借计划自己的环境放行
+        for (env, who) in i.reaches.iter().filter(|(e, _)| *e != approval_env) {
+            let other = effective_approval(reg, &class.id, &class.approval, env, &inp.rules);
+            if approval_rank(&other) > approval_rank(&eff) {
+                eff = other;
+                reached.push(format!("{} {} 被 {env} 环境的 {who}使用，按 {env} 环境判定", i.kind, i.name));
+            }
+        }
         // 计划的审批方式取各步骤中最严的；全部为 auto 时，类别里有 policy 则记为 policy（由策略放行）
         let step_mode = if eff == "auto" && class.approval == "policy" { "policy".to_string() } else { eff };
         if approval_rank(&step_mode) > approval_rank(&mode) {
@@ -202,7 +355,17 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
             object: i.object_ref(),
             status: "pending".into(),
         });
-        changes.push(Change { object: i.object_ref(), op: i.op.into(), summary: summary(i) });
+        if i.kind == "Data" && i.op == "update" && moves_data(i) {
+            must_human.push(format!("Data {}", i.name));
+        }
+        let sm = summary(i);
+        if let Some((_, w)) = sm.split_once("⚠") {
+            attention.push(format!("{}（{} {} {}）：⚠{w}", steps.last().map(|s: &Step| s.id.clone()).unwrap_or_default(), op_zh(i.op), i.kind, i.name));
+        }
+        changes.push(Change { object: i.object_ref(), op: i.op.into(), summary: sm });
+        if i.kind == "App" && i.spec().pointer("/replicas/min").and_then(Value::as_i64) == Some(0) {
+            downtime.insert("副本下限为 0，服务可能中断");
+        }
         match (i.kind.as_str(), i.op) {
             ("App", "update") => downtime.insert("应用滚动更新，正常情况下无中断"),
             ("App", "delete") => downtime.insert("被删除的应用停止服务"),
@@ -217,7 +380,7 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
     }
 
     let escalated = score >= reg.cumulative.escalate_at;
-    if escalated || irreversible {
+    if escalated || irreversible || !must_human.is_empty() {
         mode = "human".into();
     }
     let mut usage = Vec::new();
@@ -261,7 +424,8 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
         impact: Some(Impact {
             objects: items.iter().map(Item::object_ref).collect(),
             downtime: if downtime.is_empty() { "无".into() } else { downtime.into_iter().collect::<Vec<_>>().join("；") },
-            notes: None,
+            // 需要人特别留意的变化集中列在这里，审批页放在变更清单前面，不会淹没在大量无害改动里
+            notes: (!attention.is_empty()).then(|| attention.join("\n")),
         }),
         cost: Some(Cost {
             priced: false,
@@ -296,11 +460,30 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
         st.status = Some("approved".into());
     } else {
         st.status = Some("pending_approval".into());
+        let mut why = reached.clone();
+        if !must_human.is_empty() {
+            why.push(format!("{} 会换到新实例、现有数据不会迁移，不论环境和策略都需人确认", must_human.join("、")));
+        }
         if escalated {
-            st.message = Some(format!("累计分值 {score} 达到阈值 {}，需人确认（KN-08）", reg.cumulative.escalate_at));
+            why.push(format!("累计分值 {score} 达到阈值 {}，需人确认（KN-08）", reg.cumulative.escalate_at));
+        }
+        if !why.is_empty() {
+            st.message = Some(why.join("；"));
         }
     }
     st
+}
+
+/// Data 的修改会让应用改连一个新实例（现有数据不随之迁移）：实例类型、协议、模型或引擎版本变了
+fn moves_data(i: &Item) -> bool {
+    let prev = i.previous.as_ref().map(|p| p["spec"].clone()).unwrap_or_default();
+    if prev.is_null() {
+        return false;
+    }
+    let new = i.spec();
+    // 实际落点：写了 instance: dedicated 或指定了引擎即独占实例，否则在共用实例里
+    let dedicated = |s: &Value| s.get("instance").and_then(Value::as_str) == Some("dedicated") || s.get("engine").is_some_and(|e| !e.is_null());
+    dedicated(&prev) != dedicated(&new) || prev.get("protocol") != new.get("protocol") || prev.get("model") != new.get("model")
 }
 
 #[cfg(test)]
@@ -317,6 +500,8 @@ mod tests {
             desired: new,
             normalized: None,
             previous: prev,
+            notes: Vec::new(),
+            reaches: Vec::new(),
         }
     }
 
@@ -401,6 +586,45 @@ mod tests {
         let st = assemble(&inp, &[item("App", "update", Some(app("b")), Some(app("a")))]);
         assert_eq!(st.status.as_deref(), Some("approved"));
         assert_eq!(st.approval.unwrap().approved_by.unwrap().id, "rollback");
+    }
+
+    #[test]
+    fn moving_data_to_new_instance_needs_human_in_dev() {
+        let reg = Registry::load();
+        let inp = inputs(&reg, Some("dev"), vec![], 0);
+        let d = |inst: Option<&str>| {
+            let mut s = json!({ "model": "relational", "protocol": "postgres", "data_class": "internal" });
+            if let Some(i) = inst {
+                s["instance"] = json!(i);
+            }
+            json!({ "spec": s })
+        };
+        let st = assemble(&inp, &[item("Data", "update", Some(d(None)), Some(d(Some("dedicated"))))]);
+        assert_eq!(st.status.as_deref(), Some("pending_approval"));
+        assert!(st.message.unwrap_or_default().contains("不会迁移"));
+        // 没写 instance 与写 shared 落点相同，不算换实例
+        let st = assemble(&inp, &[item("Data", "update", Some(d(None)), Some(d(Some("shared"))))]);
+        assert_ne!(st.message.unwrap_or_default().contains("不会迁移"), true);
+    }
+
+    #[test]
+    fn tenant_object_used_in_prod_is_judged_as_prod() {
+        let reg = Registry::load();
+        let inp = inputs(&reg, Some("dev"), vec![], 0);
+        let cred = |v: i64| json!({ "spec": { "generate": true, "version": v } });
+        let mut rot = item("Credential", "update", Some(cred(1)), Some(cred(2)));
+        rot.project = None;
+        rot.env = None;
+        // 只有开发环境在用：按开发环境自动放行
+        rot.reaches = vec![("dev".into(), "App guestbook（board/dev）".into())];
+        let st = assemble(&inp, std::slice::from_ref(&rot));
+        assert_eq!(st.status.as_deref(), Some("approved"));
+        // 生产也在用：按生产判定，需人确认，并写明原因
+        rot.reaches.push(("prod".into(), "App web（shop/prod）".into()));
+        let st = assemble(&inp, &[rot]);
+        assert_eq!(st.status.as_deref(), Some("pending_approval"));
+        let m = st.message.unwrap_or_default();
+        assert!(m.contains("被 prod 环境的 App web（shop/prod）使用"), "{m}");
     }
 
     #[test]

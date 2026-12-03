@@ -16,6 +16,7 @@ pub mod kinds;
 pub mod naming;
 pub mod plan;
 pub mod route;
+pub mod schema;
 pub mod status;
 pub mod units;
 

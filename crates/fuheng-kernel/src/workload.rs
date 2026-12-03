@@ -15,7 +15,7 @@ use k8s_openapi::{
     api::{
         apps::v1::{Deployment, DeploymentSpec},
         core::v1::{
-            Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, PodSpec, PodTemplateSpec, Probe, ResourceRequirements,
+            Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, Lifecycle, LifecycleHandler, PodSpec, SleepAction, PodTemplateSpec, Probe, ResourceRequirements,
             SeccompProfile, SecurityContext, Service, ServicePort, ServiceSpec, TCPSocketAction,
         },
     },
@@ -130,6 +130,21 @@ fn resources(app: &App) -> Option<ResourceRequirements> {
     })
 }
 
+/// 有端口的应用退出前先等几秒：Pod 删除后，Service 摘掉它要经过 endpoints 和 kube-proxy 两跳，
+/// 期间新连接和网关复用的旧连接仍会打到它。先等再发 SIGTERM，滚动更新和回滚时入口不报 502。
+/// gracefulShutdown 是应用自己收尾要的时间，这段等待由平台另加，不占用它
+const PRE_STOP_SECS: i64 = 3;
+
+fn pre_stop(ports: &[fuheng_api::app::Port]) -> Option<Lifecycle> {
+    if ports.is_empty() {
+        return None;
+    }
+    Some(Lifecycle {
+        pre_stop: Some(LifecycleHandler { sleep: Some(SleepAction { seconds: PRE_STOP_SECS }), ..Default::default() }),
+        ..Default::default()
+    })
+}
+
 pub fn build(app: &App, inj: &Injection) -> Result<Desired, Unsupported> {
     check_supported(app)?;
     let s = &app.spec;
@@ -195,6 +210,7 @@ pub fn build(app: &App, inj: &Injection) -> Result<Desired, Unsupported> {
         readiness_probe: readiness,
         liveness_probe: liveness,
         startup_probe: startup,
+        lifecycle: pre_stop(&s.ports),
         security_context: Some(SecurityContext {
             allow_privilege_escalation: Some(false),
             capabilities: Some(Capabilities { drop: Some(vec!["NET_RAW".into()]), ..Default::default() }),
@@ -228,7 +244,7 @@ pub fn build(app: &App, inj: &Injection) -> Result<Desired, Unsupported> {
                     containers: vec![container],
                     automount_service_account_token: Some(false),
                     enable_service_links: Some(false),
-                    termination_grace_period_seconds: grace,
+                    termination_grace_period_seconds: grace.map(|g| if s.ports.is_empty() { g } else { g + PRE_STOP_SECS }),
                     ..Default::default()
                 }),
             },
@@ -297,7 +313,9 @@ gracefulShutdown: 20s
         let spec = &d.deployment.spec;
         assert_eq!(spec.selector.match_labels.as_ref().unwrap().len(), 1, "选择器只能用不可变的归属标签");
         let pod = spec.template.spec.as_ref().unwrap();
-        assert_eq!(pod.termination_grace_period_seconds, Some(20));
+        assert_eq!(pod.termination_grace_period_seconds, Some(20 + PRE_STOP_SECS), "收尾时间另加摘流等待");
+        let pre = pod.containers[0].lifecycle.as_ref().and_then(|l| l.pre_stop.as_ref()).and_then(|h| h.sleep.as_ref());
+        assert_eq!(pre.map(|s| s.seconds), Some(PRE_STOP_SECS), "有端口的应用退出前先等摘流");
         assert_eq!(pod.automount_service_account_token, Some(false));
         let c = &pod.containers[0];
         let env = c.env.as_ref().unwrap();

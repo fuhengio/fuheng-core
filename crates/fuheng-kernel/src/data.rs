@@ -27,11 +27,16 @@ use tracing::warn;
 
 use crate::common::{Ctx, Error, Owner, is_not_found, owner_of, random_secret, short_hash, write_status};
 
+/// 回滚删除失败计划新建的数据对象时，由内核打上，值是失败的计划编号
+pub const DISCARD_ANNOTATION: &str = "fuheng.dev/discard-data";
+
 pub const FINALIZER: &str = "fuheng.dev/provider-cleanup";
 const APPLIED: &str = "fuheng.dev/applied";
 const ATTEMPT: &str = "fuheng.dev/attempt";
 /// 记录失败且不再自动重试的那一次（目标加尝试序号），避免反复提交同一个失败的操作
 const FAILED: &str = "fuheng.dev/failed";
+/// 进行中的操作是为哪个目标发起的。描述或凭证变了之后，不再等上一版的操作，也不把它的结果算到新版本上
+const OP_TARGET: &str = "fuheng.dev/op-target";
 const MAX_ATTEMPTS: u32 = 3;
 
 /// 迭代 2 的内核与参考能力包还做不到的写法
@@ -52,6 +57,57 @@ pub fn check_supported(data: &Data) -> Result<(), String> {
 
 fn instance_id(data: &Data) -> String {
     data.status.as_ref().and_then(|s| s.instance_id.clone()).unwrap_or_else(|| format!("d-{}", data.uid().unwrap_or_default()))
+}
+
+/// 释放（保留数据）后的实例记在 Data 所在命名空间的注解上，键为 released.fuheng.dev/<Data 名>。
+/// 之后重建同名、同模型、同协议、同实例类型的 Data 时接回原实例，数据随之回来。
+const RELEASED_PREFIX: &str = "released.fuheng.dev/";
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+struct Released {
+    instance: String,
+    provider: String,
+    model: String,
+    protocol: String,
+    #[serde(default)]
+    kind: String,
+}
+
+fn released_of(data: &Data, instance: &str, provider: &str) -> Released {
+    Released {
+        instance: instance.into(),
+        provider: provider.into(),
+        model: data.spec.model.clone(),
+        protocol: data.spec.protocol.clone(),
+        kind: data.spec.instance.clone().unwrap_or_default(),
+    }
+}
+
+async fn patch_ns_annotation(ctx: &Ctx, ns: &str, key: &str, value: serde_json::Value) -> Result<(), Error> {
+    let api: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(ctx.client.clone());
+    api.patch(ns, &PatchParams::default(), &Patch::Merge(json!({ "metadata": { "annotations": { key: value } } }))).await?;
+    Ok(())
+}
+
+/// 新建的 Data 若有可接回的已释放实例，返回（实例编号, 能力包）
+async fn adoptable(ctx: &Ctx, data: &Data) -> Result<Option<Released>, Error> {
+    let ns = data.namespace().unwrap_or_default();
+    let api: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(ctx.client.clone());
+    let Some(n) = api.get_opt(&ns).await? else { return Ok(None) };
+    let key = format!("{RELEASED_PREFIX}{}", data.name_any());
+    let Some(r) = n.annotations().get(&key).and_then(|v| serde_json::from_str::<Released>(v).ok()) else { return Ok(None) };
+    let want = released_of(data, &r.instance, &r.provider);
+    if r != want {
+        warn!(data = %data.name_any(), "已释放的同名实例与新描述的模型、协议或实例类型不同，不接回");
+        return Ok(None);
+    }
+    // 默认能力包已经换了：按"删除后重建即换到当前默认能力包"的约定新建（H2），不接回旧实例
+    let cap = format!("data.{}", data.spec.model);
+    let default = ctx.providers.find(&cap, &data.spec.protocol).await?;
+    if default.as_ref().map(|f| f.key.as_str()) != Some(r.provider.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(r))
 }
 
 fn context(key: String, o: &Owner) -> Option<pb::OperationContext> {
@@ -155,6 +211,23 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
         write(DataStatus { phase: Phase::Failed, message: Some("缺少租户标签，请用 fuheng apply 提交".into()), ..base }).await?;
         return Ok(Action::await_change());
     };
+    // 新建的对象：先看有没有同名的已释放实例可以接回
+    if cur.instance_id.is_none() {
+        if let Some(r) = adoptable(&ctx, &data).await? {
+            let st = DataStatus {
+                phase: Phase::Progressing,
+                message: Some(format!("接回此前释放、保留了数据的实例 {}", r.instance)),
+                instance_id: Some(r.instance.clone()),
+                provider: Some(r.provider.clone()),
+                observed_generation: generation,
+                ..Default::default()
+            };
+            write(st).await?;
+            let ns = data.namespace().unwrap_or_default();
+            patch_ns_annotation(&ctx, &ns, &format!("{RELEASED_PREFIX}{}", data.name_any()), serde_json::Value::Null).await?;
+            return Ok(Action::requeue(Duration::from_millis(500)));
+        }
+    }
     if let Err(msg) = check_supported(&data) {
         write(DataStatus { phase: Phase::Unsupported, message: Some(msg), ..base }).await?;
         return Ok(Action::await_change());
@@ -198,6 +271,23 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
             ..base.clone()
         }
     };
+
+    // 0. 进行中的操作属于上一版描述：不再等它（能力包对同一实例的操作各自执行），按新描述重新发起。
+    //    否则回滚改回正确规格后，还要等错误规格的操作超时，并把它的失败当成回滚的失败
+    if let Some(op_ref) = &cur.operation
+        && annotation(&data, OP_TARGET).is_some_and(|t| t != target)
+    {
+        write(DataStatus {
+            phase: Phase::Progressing,
+            message: Some(format!("描述已更新，不再等待上一版的 {}（{}），按新描述重新执行", op_ref.method, op_ref.id)),
+            operation: None,
+            endpoint: cur.endpoint.clone(),
+            ..base
+        })
+        .await?;
+        set_annotations(&ctx, &data, json!({ OP_TARGET: null })).await?;
+        return Ok(Action::requeue(Duration::from_millis(500)));
+    }
 
     // 1. 有进行中的操作：查结果
     if let Some(op_ref) = &cur.operation {
@@ -319,6 +409,7 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
     match provider.client.install(req).await {
         Ok(op) => {
             let op = op.into_inner();
+            set_annotations(&ctx, &data, json!({ OP_TARGET: target })).await?;
             let st = DataStatus {
                 phase: Phase::Progressing,
                 message: Some(format!("正在由能力包 {} 创建", provider.key)),
@@ -382,6 +473,17 @@ async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<
             return Ok(Action::requeue(Duration::from_secs(2)));
         }
         if State::try_from(op.state) == Ok(State::Succeeded) {
+            if !data.annotations().contains_key(DISCARD_ANNOTATION) {
+                let r = released_of(data, inst, cur.provider.as_deref().unwrap_or_default());
+                let ns = data.namespace().unwrap_or_default();
+                patch_ns_annotation(
+                    ctx,
+                    &ns,
+                    &format!("{RELEASED_PREFIX}{}", data.name_any()),
+                    serde_json::Value::String(serde_json::to_string(&r).unwrap_or_default()),
+                )
+                .await?;
+            }
             release().await?;
             return Ok(Action::await_change());
         }
@@ -389,15 +491,18 @@ async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<
         write_status(&ctx.client, data, data.status.as_ref(), &deleting(msg, None)).await?;
         return Ok(Action::requeue(Duration::from_secs(30)));
     }
+    // 只有回滚删除"失败计划自己新建的数据对象"时，内核才会打上这个注解，此时连数据一起清掉
+    let discard = data.annotations().contains_key(DISCARD_ANNOTATION);
     let req = pb::UninstallRequest {
         context: context(format!("noplan/{inst}/delete/Uninstall"), &owner),
         instance: Some(pb::InstanceRef { instance_id: inst.to_string() }),
-        keep_data: true,
+        keep_data: !discard,
     };
     match provider.client.uninstall(req).await {
         Ok(op) => {
             let op = op.into_inner();
-            let st = deleting("正在释放实例（保留数据）".into(), Some(OperationRef { id: op.id, method: "Uninstall".into() }));
+            let what = if discard { "正在移除回滚中新建的实例（连同数据）" } else { "正在释放实例（保留数据）" };
+            let st = deleting(what.into(), Some(OperationRef { id: op.id, method: "Uninstall".into() }));
             write_status(&ctx.client, data, data.status.as_ref(), &st).await?;
             Ok(Action::requeue(Duration::from_secs(1)))
         }

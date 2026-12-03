@@ -144,7 +144,9 @@ impl Engine for Valkey {
         cluster::write_config(&kit.client, &spec, &acct).await?;
         cluster::ensure(&kit.client, &spec).await?;
         kit.step(op, "cluster").await;
-        let mut c = admin(kit, p, READY_TIMEOUT).await?;
+        // 等就绪期间换掉停在旧版本、起不来的 Pod
+        let mut c =
+            fuheng_provider_kit::k8s::wait_replacing_stuck(&kit.client, &p.namespace, &p.cluster, admin(kit, p, READY_TIMEOUT)).await?;
         kit.step(op, "ready").await;
         set_user(&mut c, &acct).await?;
         kit.step(op, "account").await;

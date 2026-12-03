@@ -9,7 +9,7 @@ use fuheng_proto::v0::error::Code;
 use k8s_openapi::{
     api::{
         apps::v1::StatefulSet,
-        core::v1::{Namespace, PersistentVolumeClaim, Secret, Service},
+        core::v1::{Namespace, PersistentVolumeClaim, Pod, Secret, Service},
     },
     apimachinery::pkg::apis::meta::v1::ObjectMeta,
 };
@@ -109,4 +109,51 @@ pub async fn remove_cluster(client: &Client, ns: &str, name: &str, cluster_label
         pvcs.delete_collection(&dp, &ListParams::default().labels(&format!("{cluster_label}={name}"))).await?;
     }
     Ok(())
+}
+
+/// 有状态集更新后，换掉还停在旧版本、又没就绪的 Pod。
+///
+/// StatefulSet 按序滚动：旧版本的 Pod 起不来（例如上一次把内存改得太小、一直崩溃）时，
+/// 控制器会一直等它就绪，改回正确的描述也不会替换它，回滚就此卡住直到超时冻结。
+/// 这里只删"版本不是最新、且未就绪"的 Pod，正在服务的 Pod 不动；数据在卷上，不受影响。
+pub async fn replace_stuck_pods(client: &Client, ns: &str, sts: &str) -> Result<(), OpError> {
+    let Some(s) = Api::<StatefulSet>::namespaced(client.clone(), ns).get_opt(sts).await? else { return Ok(()) };
+    let Some(update) = s.status.as_ref().and_then(|st| st.update_revision.clone()) else { return Ok(()) };
+    let replicas = s.spec.replicas.unwrap_or(1);
+    let pods: Api<Pod> = Api::namespaced(client.clone(), ns);
+    for i in 0..replicas {
+        let name = format!("{sts}-{i}");
+        let Some(p) = pods.get_opt(&name).await? else { continue };
+        let rev = p.metadata.labels.as_ref().and_then(|l| l.get("controller-revision-hash").cloned()).unwrap_or_default();
+        let ready = p
+            .status
+            .as_ref()
+            .and_then(|st| st.conditions.as_ref())
+            .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+        if rev != update && !ready {
+            tracing::info!(pod = %name, from = %rev, to = %update, "替换停在旧版本且未就绪的 Pod");
+            pods.delete(&name, &DeleteParams::default()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// 等 fut 完成（通常是等实例就绪），期间每 5 秒检查一次有状态集里卡住的 Pod 并替换
+pub async fn wait_replacing_stuck<T>(
+    client: &Client,
+    ns: &str,
+    sts: &str,
+    fut: impl std::future::Future<Output = Result<T, OpError>>,
+) -> Result<T, OpError> {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            r = &mut fut => return r,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                if let Err(e) = replace_stuck_pods(client, ns, sts).await {
+                    tracing::warn!(error = %e.message, "检查卡住的 Pod 失败");
+                }
+            }
+        }
+    }
 }

@@ -81,9 +81,12 @@ pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
     let applied = deploys.patch(&name, &apply, &Patch::Apply(&desired.deployment)).await?;
 
     let svcs: Api<Service> = Api::namespaced(ctx.client.clone(), &ns);
+    let mut aliased = false;
     match &desired.service {
         Some(svc) => {
-            svcs.patch(&name, &apply, &Patch::Apply(svc)).await?;
+            let mut svc = svc.clone();
+            aliased = keep_routed_ports(&ctx, &ns, &name, &svcs, &mut svc).await?;
+            svcs.patch(&name, &apply, &Patch::Apply(&svc)).await?;
         }
         None => {
             // 端口被删光时，清掉此前由本 App 创建的 Service
@@ -118,8 +121,50 @@ pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
     // 属主引用让 Deployment 的变化自动触发协调；Pod 的等待原因、依赖的变化不会，所以定期重查。
     // 运行中也每分钟看一次依赖：凭证轮换后要把新值注入进去
     Ok(match phase {
+        // 还留着旧端口别名：入口切到新端口后尽快去掉
+        _ if aliased => Action::requeue(Duration::from_secs(3)),
         Phase::Running => Action::requeue(Duration::from_secs(60)),
         Phase::Failed => Action::requeue(Duration::from_secs(15)),
         _ => Action::requeue(Duration::from_secs(3)),
     })
+}
+
+/// 端口号变了而入口还指着旧端口号时，Service 暂时保留旧端口号（名为 was-<旧端口>，同样指向容器端口名），
+/// 否则在入口切到新端口之前，打到旧端口的请求会落空。入口不再引用后下一次协调即去掉。
+/// 返回是否保留了别名。
+async fn keep_routed_ports(ctx: &Ctx, ns: &str, name: &str, svcs: &Api<Service>, svc: &mut Service) -> Result<bool, Error> {
+    let Some(cur) = svcs.get_opt(name).await? else { return Ok(false) };
+    let service = format!("{name}.{ns}.svc");
+    let routes = Api::<fuheng_api::Route>::namespaced(ctx.client.clone(), ns).list(&ListParams::default()).await?;
+    let routed: Vec<i64> = routes
+        .items
+        .iter()
+        .filter_map(|r| r.status.as_ref().and_then(|s| s.backend.as_ref()))
+        .filter(|b| b.service == service)
+        .map(|b| b.port)
+        .collect();
+    let Some(ports) = svc.spec.as_mut().and_then(|s| s.ports.as_mut()) else { return Ok(false) };
+    let mut extra = Vec::new();
+    for p in cur.spec.as_ref().and_then(|s| s.ports.clone()).unwrap_or_default() {
+        if ports.iter().any(|n| n.port == p.port) || !routed.contains(&(p.port as i64)) {
+            continue;
+        }
+        // 旧端口原本指向的容器端口名（别名沿用它指向的名字）
+        let target = match &p.target_port {
+            Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::String(t)) => t.clone(),
+            _ => continue,
+        };
+        let Some(now) = ports.iter().find(|n| n.name.as_deref() == Some(target.as_str())) else { continue };
+        extra.push(k8s_openapi::api::core::v1::ServicePort {
+            name: Some(format!("was-{}", p.port)),
+            port: p.port,
+            target_port: p.target_port.clone(),
+            protocol: now.protocol.clone(),
+            app_protocol: now.app_protocol.clone(),
+            ..Default::default()
+        });
+    }
+    let aliased = !extra.is_empty();
+    ports.extend(extra);
+    Ok(aliased)
 }

@@ -14,7 +14,10 @@ use fuheng_api::{
     labels,
     route::{Backend, TlsStatus, default_host, host_valid},
 };
-use k8s_openapi::api::core::v1::{ConfigMap, Secret};
+use k8s_openapi::api::{
+    apps::v1::Deployment,
+    core::v1::{ConfigMap, Secret},
+};
 use kube::{
     Resource, ResourceExt,
     api::{Api, ObjectMeta, Patch, PatchParams},
@@ -202,7 +205,9 @@ pub async fn reconcile(route: Arc<Route>, ctx: Arc<Ctx>) -> Result<Action, Error
     };
     let scheme = if tls.is_some() { "https" } else { "http" };
     let path = route.spec.http.as_ref().and_then(|h| h.paths.first().cloned()).unwrap_or_else(|| "/".into());
-    let app_ready = app.status.as_ref().is_some_and(|s| s.phase == Phase::Running);
+    // 应用在滚动更新或新版本起不来时（App 为 Progressing、Failed），旧版本的 Pod 仍在接流量：
+    // 只要 Deployment 还有就绪副本，入口就保持可用，不能让入口跟着应用的状态一起下线
+    let app_ready = app.status.as_ref().is_some_and(|s| s.phase == Phase::Running) || serving(&ctx, &ns, &target.app).await?;
     let st = RouteStatus {
         phase: if app_ready { Phase::Running } else { Phase::Progressing },
         message: (!app_ready).then(|| format!("入口已配置，等待 App {} 就绪", target.app)),
@@ -214,6 +219,29 @@ pub async fn reconcile(route: Arc<Route>, ctx: Arc<Ctx>) -> Result<Action, Error
     write(st).await?;
     // 证书续期与应用状态都要定期回看
     Ok(Action::requeue(Duration::from_secs(if running { 3600 } else { 5 })))
+}
+
+/// 描述里指定的域名能不能用：不能落在平台分给其他租户的子域名下，也不能和别的入口重复
+pub async fn host_conflict(ctx: &Ctx, tenant: &str, ns: &str, name: &str, host: &str) -> Result<Option<String>, Error> {
+    let host = host.to_ascii_lowercase();
+    let base = base_domain(ctx).await?;
+    if host == base || (host.ends_with(&format!(".{base}")) && !host.ends_with(&format!(".{tenant}.{base}"))) {
+        return Ok(Some(format!("域名 {host} 在平台子域名 {base} 下，但不属于本租户（本租户可用 *.{tenant}.{base}）")));
+    }
+    for r in Api::<Route>::all(ctx.client.clone()).list(&Default::default()).await?.items {
+        let same = r.namespace().as_deref() == Some(ns) && r.name_any() == name;
+        let used = r.status.as_ref().and_then(|s| s.host.clone()).or_else(|| r.spec.http.as_ref().and_then(|h| h.host.clone()));
+        if !same && used.is_some_and(|u| u.eq_ignore_ascii_case(&host)) {
+            return Ok(Some(format!("域名 {host} 已被另一个入口使用")));
+        }
+    }
+    Ok(None)
+}
+
+/// 应用的 Deployment 是否还有就绪副本
+async fn serving(ctx: &Ctx, ns: &str, app: &str) -> Result<bool, Error> {
+    let d = Api::<Deployment>::namespaced(ctx.client.clone(), ns).get_opt(app).await?;
+    Ok(d.and_then(|d| d.status).and_then(|s| s.ready_replicas).unwrap_or(0) > 0)
 }
 
 #[cfg(test)]

@@ -27,6 +27,8 @@ pub enum DescribeError {
     UnknownTopLevel(String, String),
     #[error("{0} 的 metadata.{1} 应为字符串")]
     NotString(String, &'static str),
+    #[error("{0} 有契约未定义的字段 {1}（描述里不能写密钥值；凭证的值请由人用 fuheng credential set 录入）")]
+    UndeclaredFields(String, String),
 }
 
 /// 一份描述转换后的结果
@@ -121,6 +123,11 @@ pub fn to_target(doc: &Value) -> Result<Target, DescribeError> {
     if let Some(Value::Array(aliases)) = md.get("aliases") {
         let joined: Vec<&str> = aliases.iter().filter_map(Value::as_str).collect();
         meta["annotations"] = json!({ labels::ALIASES: joined.join(",") });
+    }
+    let spec = obj.get("spec").cloned().unwrap_or(Value::Null);
+    let extra = crate::schema::undeclared_fields(kind.kind, &spec);
+    if !extra.is_empty() {
+        return Err(DescribeError::UndeclaredFields(format!("{} {name}", kind.kind), extra.join("、")));
     }
     let object = json!({
         "apiVersion": API_VERSION,

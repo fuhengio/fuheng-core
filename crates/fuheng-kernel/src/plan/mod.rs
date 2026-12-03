@@ -170,6 +170,9 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
     if plan.namespace().as_deref() != Some(tenant_namespace(&tenant).as_str()) {
         return refuse(ctx, plan, "计划必须提交到租户自己的命名空间".into()).await;
     }
+    if let Some(m) = foreign_namespace(client, &tenant_namespace(&tenant), &tenant).await? {
+        return refuse(ctx, plan, m).await;
+    }
     let targets = match targets_of(&plan.spec) {
         Ok(t) => t,
         Err(e) => return refuse(ctx, plan, e).await,
@@ -178,6 +181,7 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
     let mut envs = std::collections::BTreeSet::new();
     let mut items = Vec::new();
     let mut unsupported = Vec::new();
+    let mut invalid = Vec::new();
 
     for t in &targets {
         let l = t.object["metadata"]["labels"].as_object().cloned().unwrap_or_default();
@@ -195,6 +199,9 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
             && let Some(f) = c.annotations().get(FROZEN_ANNOTATION)
         {
             return refuse(ctx, plan, format!("{} 已因计划 {f} 回滚失败而冻结，需人工处理后解除", t.display())).await;
+        }
+        if let Some(m) = foreign_namespace(client, &t.namespace, &tenant).await? {
+            return refuse(ctx, plan, format!("{}：{m}", t.display())).await;
         }
         // 用服务端试运行校验描述，并得到补上默认值之后的样子，用来判断是否真有变化
         let ns_exists = Api::<Namespace>::all(client.clone()).get_opt(&t.namespace).await?.is_some();
@@ -246,8 +253,26 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
                 {
                     unsupported.push(format!("{}：{m}", t.display()));
                 }
+                if let Some(host) = dry["spec"]["http"]["host"].as_str() {
+                    if let Some(m) = crate::route::host_conflict(ctx, &tenant, &t.namespace, &t.name, host).await? {
+                        invalid.push(format!("{}：{m}", t.display()));
+                    }
+                }
+            }
+            "Agent" => {
+                if dry["spec"]["type"] == "operations" {
+                    invalid.push(format!("{}：operations 类型的 Agent 只能在平台作用域声明，不能出现在租户里（R8）", t.display()));
+                }
             }
             _ => {}
+        }
+        if matches!(t.kind.kind, "App" | "Data" | "Job" | "Model") {
+            for f in zero_resources(&dry["spec"]["resources"]) {
+                invalid.push(format!("{}：resources.{f} 不能为 0（不写则用默认值）", t.display()));
+            }
+        }
+        if t.kind.kind == "Policy" && dry["spec"]["type"] == "approval" {
+            invalid.extend(loosened_rules(&reg, &dry["spec"]).into_iter().map(|m| format!("{}：{m}", t.display())));
         }
         let previous = current.map(|c| serde_json::to_value(c).unwrap_or_default());
         let unchanged = previous.as_ref().is_some_and(|p| {
@@ -258,6 +283,11 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
         if unchanged {
             continue;
         }
+        let reaches = if t.kind.kind == "Credential" && previous.is_some() {
+            credential_users(client, &tenant, &t.name).await?
+        } else {
+            Vec::new()
+        };
         items.push(Item {
             kind: t.kind.kind.into(),
             name: t.name.clone(),
@@ -267,7 +297,12 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
             desired: Some(t.object.clone()),
             normalized: Some(dry),
             previous,
+            notes: Vec::new(),
+            reaches,
         });
+    }
+    if !invalid.is_empty() {
+        return refuse(ctx, plan, format!("计划违反平台规则。{}", invalid.join("；"))).await;
     }
     if !unsupported.is_empty() {
         return refuse(ctx, plan, format!("计划里有当前版本做不到的写法。{}", unsupported.join("；"))).await;
@@ -296,12 +331,14 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
             desired: None,
             normalized: None,
             previous: Some(serde_json::to_value(current).unwrap_or_default()),
+            notes: dependents(client, &tenant, &d.kind, &d.name, d.project.as_deref(), d.env.as_deref()).await?,
+            reaches: if d.kind == "Credential" { credential_users(client, &tenant, &d.name).await? } else { Vec::new() },
         });
     }
     if envs.len() > 1 {
         return refuse(ctx, plan, format!("一个计划只能涉及一个环境，这里有 {}", envs.into_iter().collect::<Vec<_>>().join("、"))).await;
     }
-    let over = quota_violations(client, &tenant, &items).await?;
+    let over = quota_violations(client, &tenant, &items, plan).await?;
     if !over.is_empty() {
         return refuse(ctx, plan, format!("超出租户 {tenant} 的配额：{}。请调小资源或副本数，或请租户管理员调整配额", over.join("；")))
             .await;
@@ -384,7 +421,7 @@ pub async fn grant_agents(client: &Client, ns: &str, tenant: &str) -> Result<(),
 }
 
 /// 按租户的 quota 策略核对这次变更（H3 的"超配额"在计划阶段拦下）
-async fn quota_violations(client: &Client, tenant: &str, items: &[Item]) -> Result<Vec<String>, Error> {
+async fn quota_violations(client: &Client, tenant: &str, items: &[Item], this: &Plan) -> Result<Vec<String>, Error> {
     use std::collections::BTreeMap;
     let selector = ListParams::default().labels(&format!("{}={tenant}", labels::TENANT));
     let key_of = |i: &Item| {
@@ -414,6 +451,32 @@ async fn quota_violations(client: &Client, tenant: &str, items: &[Item]) -> Resu
             before.insert((kind.to_string(), o.namespace().unwrap_or_default(), o.name_any()), o.data["spec"].clone());
         }
     }
+    // 同租户里还没执行完的计划（待批准、已批准、执行中）视同已经生效：
+    // 否则两个各自不超、合起来超的计划都能通过这一关
+    let plans: Api<Plan> = Api::namespaced(client.clone(), &tenant_namespace(tenant));
+    for p in plans.list(&ListParams::default()).await?.items {
+        let st = p.status.as_ref().and_then(|s| s.status.clone()).unwrap_or_default();
+        // 还没生成完的计划（几乎同时提交的）按创建先后：先提交的算进后提交的，反过来不算
+        let earlier = (p.creation_timestamp(), p.name_any()) < (this.creation_timestamp(), this.name_any());
+        let in_flight = matches!(st.as_str(), "pending_approval" | "approved" | "executing") || (st.is_empty() && earlier);
+        if p.name_any() == this.name_any() || !in_flight {
+            continue;
+        }
+        for d in &p.spec.desired {
+            if let Ok(t) = describe::to_target(d)
+                && matches!(t.kind.kind, "App" | "Data")
+            {
+                before.insert((t.kind.kind.to_string(), t.namespace.clone(), t.name.clone()), t.object["spec"].clone());
+            }
+        }
+        for d in &p.spec.delete {
+            if let (Some(k), true) = (kind_of(&d.kind), matches!(d.kind.as_str(), "App" | "Data"))
+                && let Some(ns) = namespace_of(tenant, k, d.project.as_deref(), d.env.as_deref())
+            {
+                before.remove(&(d.kind.clone(), ns, d.name.clone()));
+            }
+        }
+    }
     let mut after = before.clone();
     for i in items.iter().filter(|i| matches!(i.kind.as_str(), "App" | "Data")) {
         let Some(key) = key_of(i) else { continue };
@@ -423,6 +486,142 @@ async fn quota_violations(client: &Client, tenant: &str, items: &[Item]) -> Resu
         };
     }
     Ok(crate::quota::violations(crate::quota::tenant_usage(&before), crate::quota::tenant_usage(&after), limits))
+}
+
+/// 资源请求写成 0（如 cpu: "0"、memory: "0Mi"）：等于不保证任何资源，又会被当成"写了值"而不补默认值
+fn zero_resources(res: &Value) -> Vec<&'static str> {
+    let zero = |s: &str| {
+        let num: String = s.trim().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        !num.is_empty() && num.parse::<f64>().is_ok_and(|n| n == 0.0)
+    };
+    ["cpu", "memory"]
+        .into_iter()
+        .filter(|f| match &res[*f] {
+            Value::String(s) => zero(s),
+            Value::Number(n) => n.as_f64() == Some(0.0),
+            _ => false,
+        })
+        .collect()
+}
+
+/// 审批策略只能收紧：比环境默认更宽的规则（如把生产发布改成自动）一律不接受，
+/// 否则一个获准的策略变更就能让之后的生产变更绕过人
+fn loosened_rules(reg: &Registry, spec: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in spec["approvals"].as_array().into_iter().flatten() {
+        let class_id = r["actionClass"].as_str().unwrap_or_default();
+        let Some(class) = reg.class(class_id) else {
+            out.push(format!("未知的动作类别 {class_id}"));
+            continue;
+        };
+        let envs: Vec<String> = match r["env"].as_str() {
+            Some(e) => vec![e.to_string()],
+            None => ["dev", "preview", "prod"].iter().map(|e| e.to_string()).collect(),
+        };
+        let require = r["require"].as_str().unwrap_or("human");
+        for env in envs {
+            let default = assemble::effective_approval(reg, &class.id, &class.approval, &env, &[]);
+            let wanted = if require == "policy" { reg.policy_default(&env) } else { require.to_string() };
+            if fuheng_api::actions::approval_rank(&wanted) < fuheng_api::actions::approval_rank(&default) {
+                out.push(format!("{class_id} 在 {env} 环境默认为 {default}，策略写成 {require} 是放宽；审批策略只能比默认更严"));
+            }
+        }
+    }
+    out
+}
+
+/// 命名空间已存在、却不属于这个租户时的说明。
+///
+/// 命名规则 f-<租户> 与 f-<租户>-<项目>-<环境> 中都允许连字符，不同的租户可能拼出同一个命名空间
+/// （如租户 acme-shop-dev 的租户命名空间就是租户 acme 的项目 shop、环境 dev 的命名空间）。
+/// 先占用的租户拥有它，后来的一律拒绝，否则后者的 Agent 会被授予前者命名空间的权限
+pub(crate) async fn foreign_namespace(client: &Client, ns: &str, tenant: &str) -> Result<Option<String>, Error> {
+    let Some(n) = Api::<Namespace>::all(client.clone()).get_opt(ns).await? else { return Ok(None) };
+    let owner = n.labels().get(labels::TENANT).cloned();
+    Ok(match owner {
+        Some(o) if o == tenant => None,
+        Some(o) => Some(format!("命名空间 {ns} 已属于租户 {o}，与租户 {tenant} 的命名撞上了；请换一个租户名或项目名")),
+        None => Some(format!("命名空间 {ns} 已存在且不归平台管理，不能使用")),
+    })
+}
+
+/// 租户里在用某个凭证的 Data 和 App：(所在环境, 显示名)
+async fn credential_users(client: &Client, tenant: &str, name: &str) -> Result<Vec<(String, String)>, Error> {
+    let selector = ListParams::default().labels(&format!("{}={tenant}", labels::TENANT));
+    let list = |k: &str| Api::<DynamicObject>::all_with(client.clone(), &ar(kind_of(k).expect("种类")));
+    let label = |o: &DynamicObject, l: &str| o.labels().get(l).cloned().unwrap_or_default();
+    let mut users = Vec::new();
+    for d in list("Data").list(&selector).await?.items {
+        if d.data["spec"]["credential"]["credential"] == name {
+            let env = label(&d, labels::ENV);
+            users.push((env.clone(), format!("Data {}（{}/{env}）", d.name_any(), label(&d, labels::PROJECT))));
+        }
+    }
+    for a in list("App").list(&selector).await?.items {
+        let spec = &a.data["spec"];
+        let in_env = spec["env"].as_array().into_iter().flatten().any(|e| e["credentialRef"]["credential"] == name);
+        if in_env || spec["source"]["pullSecret"]["credential"] == name {
+            let env = label(&a, labels::ENV);
+            users.push((env.clone(), format!("App {}（{}/{env}）", a.name_any(), label(&a, labels::PROJECT))));
+        }
+    }
+    Ok(users)
+}
+
+/// 删除一个对象时仍依赖它的对象（审批页要让人看到影响面）
+async fn dependents(
+    client: &Client,
+    tenant: &str,
+    kind: &str,
+    name: &str,
+    project: Option<&str>,
+    env: Option<&str>,
+) -> Result<Vec<String>, Error> {
+    let selector = ListParams::default().labels(&format!("{}={tenant}", labels::TENANT));
+    let list = |k: &str| {
+        let k = kind_of(k).expect("种类");
+        Api::<DynamicObject>::all_with(client.clone(), &ar(k))
+    };
+    let label = |o: &DynamicObject, l: &str| o.labels().get(l).cloned().unwrap_or_default();
+    let place = |o: &DynamicObject| format!("{}/{}", label(o, labels::PROJECT), label(o, labels::ENV));
+    let mut users = Vec::new();
+    match kind {
+        "Data" => {
+            for a in list("App").list(&selector).await?.items {
+                let own = label(&a, labels::PROJECT);
+                let hit = a.data["spec"]["dependsOn"].as_array().into_iter().flatten().any(|r| {
+                    r["kind"] == "Data" && r["name"] == name && r["project"].as_str().unwrap_or(&own) == project.unwrap_or_default()
+                });
+                if hit && label(&a, labels::ENV) == env.unwrap_or_default() {
+                    users.push(format!("App {}（{}）", a.name_any(), place(&a)));
+                }
+            }
+            if !users.is_empty() {
+                users = vec![format!("仍依赖它的对象：{}；删除后它们将连不上这个数据库", users.join("、"))];
+            }
+        }
+        "Credential" => {
+            users = credential_users(client, tenant, name).await?.into_iter().map(|(_, who)| who).collect();
+            if !users.is_empty() {
+                users = vec![format!("仍在使用它的对象：{}；删除后它们将拿不到口令", users.join("、"))];
+            }
+        }
+        "App" => {
+            for r in list("Route").list(&selector).await?.items {
+                if r.data["spec"]["target"]["app"] == name
+                    && label(&r, labels::PROJECT) == project.unwrap_or_default()
+                    && label(&r, labels::ENV) == env.unwrap_or_default()
+                {
+                    users.push(format!("Route {}（{}）", r.name_any(), place(&r)));
+                }
+            }
+            if !users.is_empty() {
+                users = vec![format!("指向它的入口：{}；删除后入口不可用", users.join("、"))];
+            }
+        }
+        _ => {}
+    }
+    Ok(users)
 }
 
 /// 租户里 approval 类型 Policy 的规则
@@ -567,6 +766,13 @@ async fn start(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Err
     // 建好涉及的项目命名空间，带上租户、项目、环境标签
     for t in targets_of(&plan.spec).unwrap_or_default() {
         let nss: Api<Namespace> = Api::all(client.clone());
+        let tenant = st.scope.as_ref().map(|s| s.tenant.clone()).unwrap_or_default();
+        if let Some(m) = foreign_namespace(client, &t.namespace, &tenant).await? {
+            st.status = Some("failed".into());
+            st.message = Some(format!("执行前核对失败，未做任何改动：{m}"));
+            save(ctx, plan, st).await?;
+            return Ok(Action::await_change());
+        }
         if nss.get_opt(&t.namespace).await?.is_none() {
             let ns = Namespace {
                 metadata: ObjectMeta { name: Some(t.namespace.clone()), labels: Some(t.namespace_labels.clone()), ..Default::default() },
@@ -638,6 +844,16 @@ async fn step(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Erro
     let failure = match s.status.as_str() {
         "pending" => {
             let res = if op == "delete" {
+                // 回滚删除的是失败计划自己新建的数据对象时，实例和数据卷一并清掉，不留遗留：
+                // 这些数据只存在于失败的那次执行里。原本就有的数据对象不会走到这里（回滚恢复的是上一版）
+                if s.object.kind == "Data"
+                    && let Some(parent) = plan.labels().get(ROLLBACK_OF_LABEL)
+                    && let Some(cur) = objects(client, &ns, kind).get_opt(&s.object.name).await?
+                    && cur.annotations().get(PLAN_STEP_ANNOTATION).is_some_and(|a| a.starts_with(&format!("{parent}/")))
+                {
+                    let body = json!({ "metadata": { "annotations": { crate::data::DISCARD_ANNOTATION: parent } } });
+                    objects(client, &ns, kind).patch(&s.object.name, &PatchParams::default(), &Patch::Merge(&body)).await?;
+                }
                 match objects(client, &ns, kind).delete(&s.object.name, &DeleteParams::background()).await {
                     Ok(_) => Ok(()),
                     Err(kube::Error::Api(e)) if e.code == 404 => Ok(()),
@@ -815,6 +1031,14 @@ async fn watch_rollback(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Ac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_resources_found() {
+        assert_eq!(zero_resources(&json!({ "cpu": "0", "memory": "64Mi" })), vec!["cpu"]);
+        assert_eq!(zero_resources(&json!({ "cpu": "0m", "memory": "0Mi" })), vec!["cpu", "memory"]);
+        assert!(zero_resources(&json!({ "cpu": "0.5", "memory": "64Mi" })).is_empty());
+        assert!(zero_resources(&Value::Null).is_empty());
+    }
 
     #[test]
     fn time_roundtrip() {

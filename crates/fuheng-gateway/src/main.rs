@@ -65,7 +65,7 @@ impl ResolvesServerCert for Certs {
 struct State {
     table: RwLock<Arc<Table>>,
     certs: Arc<Certs>,
-    client: HttpClient<HttpConnector, Incoming>,
+    client: HttpClient<HttpConnector, Body>,
     fair: fair::Fairness,
 }
 
@@ -75,6 +75,9 @@ fn text(status: StatusCode, msg: &str) -> Response<Body> {
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
     r
 }
+
+/// 握手或转发超过这个时长记一条警告
+const SLOW: Duration = Duration::from_secs(1);
 
 /// 逐跳头部不转发（RFC 9110 7.6.1）
 const HOP_BY_HOP: &[&str] =
@@ -131,8 +134,27 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>, https: bool, peer
         h.insert("x-forwarded-host", v);
     }
     let started = std::time::Instant::now();
-    let res = state.client.request(req).await;
-    state.fair.record(&entry.tenant, started.elapsed());
+    // GET、HEAD 不带请求体且可重复：连不上后端（例如连到正在退出的 Pod）时换一条连接重试一次
+    let idempotent = matches!(*req.method(), hyper::Method::GET | hyper::Method::HEAD);
+    let res = if idempotent {
+        let (parts, _) = req.into_parts();
+        let empty = || http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}).boxed();
+        let first = state.client.request(Request::from_parts(parts.clone(), empty())).await;
+        match first {
+            Err(e) if e.is_connect() => {
+                tracing::debug!(route = %entry.route, error = %e, "连接后端失败，重试一次");
+                state.client.request(Request::from_parts(parts, empty())).await
+            }
+            other => other,
+        }
+    } else {
+        state.client.request(req.map(|b| b.boxed())).await
+    };
+    let spent = started.elapsed();
+    state.fair.record(&entry.tenant, spent);
+    if spent > SLOW {
+        warn!(route = %entry.route, backend = %entry.backend, ms = spent.as_millis() as u64, "转发慢");
+    }
     match res {
         Ok(resp) => Ok(resp.map(|b| b.boxed())),
         Err(e) => {
@@ -152,10 +174,28 @@ async fn serve(listener: TcpListener, state: Arc<State>, tls: Option<TlsAcceptor
             let svc = service_fn(move |req| handle(state.clone(), req, https, peer));
             let builder = hyper::server::conn::http1::Builder::new();
             let res = match tls {
-                Some(acc) => match tokio::time::timeout(Duration::from_secs(10), acc.accept(stream)).await {
-                    Ok(Ok(s)) => builder.serve_connection(TokioIo::new(s), svc).await,
-                    _ => return,
-                },
+                Some(acc) => {
+                    // 握手慢或失败时记一笔，便于区分"网关没收到/没处理"和"后端慢"
+                    let t0 = std::time::Instant::now();
+                    let r = tokio::time::timeout(Duration::from_secs(10), acc.accept(stream)).await;
+                    let spent = t0.elapsed();
+                    match r {
+                        Ok(Ok(s)) => {
+                            if spent > SLOW {
+                                warn!(%peer, ms = spent.as_millis() as u64, "TLS 握手慢");
+                            }
+                            builder.serve_connection(TokioIo::new(s), svc).await
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!(%peer, error = %e, "TLS 握手失败");
+                            return;
+                        }
+                        Err(_) => {
+                            warn!(%peer, "TLS 握手 10 秒未完成");
+                            return;
+                        }
+                    }
+                }
                 None => builder.serve_connection(TokioIo::new(stream), svc).await,
             };
             if let Err(e) = res {
@@ -247,7 +287,13 @@ async fn main() -> Result<()> {
     let state = Arc::new(State {
         table: RwLock::new(Arc::new(Table::default())),
         certs: certs.clone(),
-        client: HttpClient::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build_http(),
+        client: {
+            // 连接后端最多等 1 秒：连到已经不在的 Pod 时尽快失败，由上面的重试换一条连接
+            let mut conn = HttpConnector::new();
+            conn.set_connect_timeout(Some(Duration::from_secs(1)));
+            conn.set_nodelay(true);
+            HttpClient::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(conn)
+        },
         fair: fair::Fairness::new(fair::Config::from_env()),
     });
     // 周期性统计各租户速率与转发耗时，吃紧时给超出份额的租户限速
@@ -274,10 +320,14 @@ async fn main() -> Result<()> {
     let http = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], http_port))).await?;
     let https = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], https_port))).await?;
     info!(http_port, https_port, version = env!("CARGO_PKG_VERSION"), "符衡入口网关已启动");
+    // 三个循环各自成任务：转发表重建（读证书、解析）期间不耽误接入新连接
+    let mut sync_task = tokio::spawn(sync(client, state.clone()));
+    let mut http_task = tokio::spawn(serve(http, state.clone(), None));
+    let mut https_task = tokio::spawn(serve(https, state, Some(acceptor)));
     tokio::select! {
-        _ = sync(client, state.clone()) => {}
-        _ = serve(http, state.clone(), None) => {}
-        _ = serve(https, state, Some(acceptor)) => {}
+        r = &mut sync_task => warn!(?r, "转发表同步结束"),
+        r = &mut http_task => warn!(?r, "HTTP 接入结束"),
+        r = &mut https_task => warn!(?r, "HTTPS 接入结束"),
         _ = tokio::signal::ctrl_c() => info!("入口网关退出"),
     }
     Ok(())

@@ -79,7 +79,13 @@ pub async fn submit(client: &Client, user: &str, req: Request, reason: Option<St
     let nss: Api<Namespace> = Api::all(client.clone());
     // Agent 无权查看命名空间；它本身就在租户命名空间里，所以无权查看时视为已存在
     let exists = match nss.get_opt(&ns).await {
-        Ok(n) => n.is_some(),
+        Ok(Some(n)) => {
+            if n.labels().get(labels::TENANT).map(String::as_str) != Some(req.tenant.as_str()) || n.labels().contains_key(labels::PROJECT) {
+                bail!("命名空间 {ns} 已属于别的租户或项目，不能作为租户 {} 的租户命名空间；请换一个租户名", req.tenant);
+            }
+            true
+        }
+        Ok(None) => false,
         Err(kube::Error::Api(s)) if s.code == 403 => true,
         Err(e) => return Err(e.into()),
     };
@@ -173,6 +179,13 @@ pub fn format_plan(p: &Plan) -> String {
     }
     if let Some(r) = &st.rollback_of {
         let _ = writeln!(o, "  这是计划 {r} 的回滚计划");
+    }
+    // 需要人特别留意的变化放在变更清单前面，不会淹没在大量无害改动里
+    if let Some(notes) = st.impact.as_ref().and_then(|i| i.notes.as_ref()) {
+        let _ = writeln!(o, "  ⚠ 请特别留意：");
+        for n in notes.lines() {
+            let _ = writeln!(o, "    {n}");
+        }
     }
     if !st.changes.is_empty() {
         let _ = writeln!(o, "  变更：");

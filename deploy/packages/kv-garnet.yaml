@@ -21,6 +21,10 @@ rules:
   - apiGroups: [""]
     resources: [services, secrets]
     verbs: [get, list, watch, create, patch, update, delete]
+  # 回滚改回规格后，替换停在旧版本、起不来的 Pod
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, delete]
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
     verbs: [get, list, delete, deletecollection]

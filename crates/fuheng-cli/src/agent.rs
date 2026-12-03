@@ -20,7 +20,7 @@ use k8s_openapi::api::{
     rbac::v1::{RoleBinding, RoleRef, Subject},
 };
 use kube::{
-    Client,
+    Client, ResourceExt,
     api::{Api, ListParams, ObjectMeta, Patch, PatchParams, PostParams},
     config::Kubeconfig,
 };
@@ -88,9 +88,22 @@ pub async fn create(client: &Client, name: &str, tenant: &str, hours: i64, out: 
     }
     let ns = tenant_namespace(tenant);
     let nss: Api<Namespace> = Api::all(client.clone());
-    if nss.get_opt(&ns).await?.is_none() {
-        let body = json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": ns, "labels": { labels::TENANT: tenant } } });
-        nss.patch(&ns, &PatchParams::apply(CLI_MANAGER), &Patch::Apply(&body)).await?;
+    match nss.get_opt(&ns).await? {
+        None => {
+            let body = json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": ns, "labels": { labels::TENANT: tenant } } });
+            nss.patch(&ns, &PatchParams::apply(CLI_MANAGER), &Patch::Apply(&body)).await?;
+        }
+        // 租户命名空间可能和别的租户的项目命名空间同名（f-acme-shop-dev 既可以是租户 acme-shop-dev 的，
+        // 也可以是租户 acme 的项目 shop、环境 dev 的）。已属于别的租户时不签发，否则新身份会拿到别人命名空间的权限
+        Some(n) => {
+            let owner = n.labels().get(labels::TENANT).cloned();
+            if owner.as_deref() != Some(tenant) || n.labels().contains_key(labels::PROJECT) {
+                bail!(
+                    "命名空间 {ns} 已属于{}，不能作为租户 {tenant} 的租户命名空间；请换一个租户名",
+                    owner.map(|o| format!("租户 {o} 的项目")).unwrap_or_else(|| "平台之外的用途".into())
+                );
+            }
+        }
     }
     let account = agent_account(name);
     let sa = ServiceAccount {
