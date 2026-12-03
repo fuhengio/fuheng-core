@@ -118,11 +118,11 @@ spec:
       port: 50051
       targetPort: grpc
 ---
-# 提供者登记表：键为 <能力>.<协议>，值为 gRPC 地址。换提供者只改这里，内核不变
+# 提供者登记表：登记本能力包的地址。各能力默认用哪个能力包由安装程序写入（键为 <能力>.<协议>）
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: fuheng-providers
   namespace: fuheng-system
 data:
-  data.relational.postgres: http://pg-hosted.fuheng-system.svc:50051
+  providers.pg-hosted: http://pg-hosted.fuheng-system.svc:50051

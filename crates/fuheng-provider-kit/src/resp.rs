@@ -1,7 +1,7 @@
 // Copyright 2026 成都商盟互动科技有限公司
 // SPDX-License-Identifier: Apache-2.0
 
-//! 最小的 RESP 客户端：只够管理账号、探活。参数一律以批量字符串发送，不拼接命令文本。
+//! 最小的 RESP 客户端（兼容 Redis 协议的缓存类能力包共用）：只够管理账号、探活。参数一律以批量字符串发送，不拼接命令文本。
 
 use std::time::Duration;
 

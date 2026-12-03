@@ -18,14 +18,20 @@ pub const DEFAULT_IMAGE: &str = concat!("fuheng/kernel:", env!("CARGO_PKG_VERSIO
 pub const DEFAULT_PG_IMAGE: &str = concat!("fuheng/pg-hosted:", env!("CARGO_PKG_VERSION"));
 pub const DEFAULT_GATEWAY_IMAGE: &str = concat!("fuheng/gateway:", env!("CARGO_PKG_VERSION"));
 pub const DEFAULT_KV_IMAGE: &str = concat!("fuheng/kv-hosted:", env!("CARGO_PKG_VERSION"));
+pub const DEFAULT_KV_GARNET_IMAGE: &str = concat!("fuheng/kv-garnet:", env!("CARGO_PKG_VERSION"));
+/// 可选的缓存能力包（data.kv/redis）
+pub const KV_PROVIDERS: &[&str] = &["kv-hosted", "kv-garnet"];
 
 pub struct Images {
     pub kernel: String,
     pub pg: String,
-    pub kv: String,
+    /// 缓存能力包的镜像；None 时用所选能力包的默认镜像
+    pub kv: Option<String>,
     pub gateway: String,
     /// 平台分配子域名用的基础域名
     pub base_domain: String,
+    /// 新建缓存实例默认用哪个能力包（已有实例仍由创建它的能力包管理）
+    pub kv_provider: String,
 }
 
 /// 契约 CRD，来自 contract/crds（scripts/sync-contract.sh 同步）
@@ -50,7 +56,35 @@ const ADMISSION_MANIFEST: &str = include_str!("../../../deploy/admission.yaml");
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("pg-hosted", include_str!("../../../deploy/packages/pg-hosted.yaml"), "PG_HOSTED_IMAGE"),
     ("kv-hosted", include_str!("../../../deploy/packages/kv-hosted.yaml"), "KV_HOSTED_IMAGE"),
+    ("kv-garnet", include_str!("../../../deploy/packages/kv-garnet.yaml"), "KV_GARNET_IMAGE"),
 ];
+
+/// 要安装的能力包与镜像：PostgreSQL 一个，缓存只装所选的那个（之前装过的另一个保持不动，
+/// 它建的实例继续由它管理）
+fn chosen_packages(images: &Images) -> Result<Vec<(&'static str, &'static str, &'static str, String)>> {
+    if !KV_PROVIDERS.contains(&images.kv_provider.as_str()) {
+        bail!("不认识的缓存能力包 {}，可选：{}", images.kv_provider, KV_PROVIDERS.join("、"));
+    }
+    Ok(PACKAGES
+        .iter()
+        .filter(|(name, ..)| *name == "pg-hosted" || *name == images.kv_provider)
+        .map(|(name, text, placeholder)| {
+            let image = match *name {
+                "pg-hosted" => images.pg.clone(),
+                "kv-hosted" => images.kv.clone().unwrap_or_else(|| DEFAULT_KV_IMAGE.into()),
+                _ => images.kv.clone().unwrap_or_else(|| DEFAULT_KV_GARNET_IMAGE.into()),
+            };
+            (*name, *text, *placeholder, image)
+        })
+        .collect())
+}
+
+/// 各能力新建实例时默认用的能力包，写进登记表
+fn defaults(images: &Images) -> Value {
+    serde_json::json!({ "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": { "name": "fuheng-providers", "namespace": "fuheng-system" },
+        "data": { "data.relational.postgres": "pg-hosted", "data.kv.redis": images.kv_provider } })
+}
 
 /// 清单里出现的资源种类：(apiVersion, kind) → (复数, 是否属于命名空间)
 fn resource_of(api_version: &str, kind: &str) -> Result<(ApiResource, bool)> {
@@ -167,14 +201,15 @@ pub async fn install(client: &Client, images: &Images, crds_only: bool, no_packa
         println!("  {}", apply(client, &d, "fuheng-install").await?);
     }
     if !no_packages {
-        for (name, text, placeholder) in PACKAGES {
-            let image = if *name == "kv-hosted" { &images.kv } else { &images.pg };
+        for (name, text, placeholder, image) in chosen_packages(images)? {
             println!("安装参考能力包 {name}（镜像 {image}）");
-            for d in docs(&text.replace(placeholder, image))? {
+            for d in docs(&text.replace(placeholder, &image))? {
                 println!("  {}", apply(client, &d, &format!("fuheng-install-{name}")).await?);
             }
             wait_deployment(client, name).await?;
         }
+        apply(client, &defaults(images), "fuheng-install-defaults").await?;
+        println!("新建缓存实例默认用 {}（已有实例仍由创建它的能力包管理）", images.kv_provider);
     }
     println!("安装完成，用时 {:.1} 秒", start.elapsed().as_secs_f32());
     Ok(())
@@ -208,9 +243,31 @@ mod tests {
                 resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
             }
             assert!(
-                d.iter().any(|d| d["kind"] == "ConfigMap" && d["metadata"]["name"] == "fuheng-providers"),
-                "{name} 没有登记到提供者登记表"
+                d.iter().any(|d| d["kind"] == "ConfigMap"
+                    && d["metadata"]["name"] == "fuheng-providers"
+                    && d["data"].as_object().is_some_and(|m| m.len() == 1 && m.contains_key(&format!("providers.{name}")))),
+                "{name} 应当只在登记表里登记自己的地址（providers.{name}）"
             );
         }
+    }
+
+    fn images(kv_provider: &str) -> Images {
+        Images {
+            kernel: "k".into(),
+            pg: "pg".into(),
+            kv: None,
+            gateway: "g".into(),
+            base_domain: "fuheng.local".into(),
+            kv_provider: kv_provider.into(),
+        }
+    }
+
+    #[test]
+    fn only_the_chosen_cache_package_is_installed() {
+        let names = |p: &str| chosen_packages(&images(p)).unwrap().into_iter().map(|(n, .., i)| (n, i)).collect::<Vec<_>>();
+        assert_eq!(names("kv-hosted"), [("pg-hosted", "pg".to_string()), ("kv-hosted", DEFAULT_KV_IMAGE.to_string())]);
+        assert_eq!(names("kv-garnet"), [("pg-hosted", "pg".to_string()), ("kv-garnet", DEFAULT_KV_GARNET_IMAGE.to_string())]);
+        assert!(chosen_packages(&images("memcached")).is_err());
+        assert_eq!(defaults(&images("kv-garnet"))["data"]["data.kv.redis"], "kv-garnet");
     }
 }

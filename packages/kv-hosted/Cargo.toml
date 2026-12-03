@@ -13,7 +13,7 @@ publish.workspace = true
 [dependencies]
 fuheng-api.workspace = true
 fuheng-proto.workspace = true
-fuheng-provider-kit.workspace = true
+fuheng-provider-kit = { workspace = true, features = ["resp"] }
 anyhow.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true

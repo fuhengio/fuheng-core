@@ -6,6 +6,8 @@
 
 pub mod k8s;
 pub mod lifecycle;
+#[cfg(feature = "resp")]
+pub mod resp;
 pub mod store;
 
 pub use lifecycle::{Engine, Kit, serve};

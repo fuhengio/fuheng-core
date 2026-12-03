@@ -12,6 +12,8 @@ publish.workspace = true
 
 [features]
 postgres = ["dep:tokio-postgres"]
+# 兼容 Redis 协议的最小客户端（缓存类能力包用）
+resp = ["tokio/net", "tokio/io-util"]
 
 [dependencies]
 fuheng-api.workspace = true

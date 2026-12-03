@@ -1,0 +1,33 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# H2（换提供者应用无感）用的留言板：与迭代 5 的示例相同，只是缓存账号用显式的生成型凭证，便于测轮换。
+# PROJECT 与 VERSION 由 scripts/e2e-h2.sh 替换；文件里没有任何关于缓存由谁提供的字样。
+apiVersion: fuheng.dev/v0
+kind: Credential
+metadata: { name: counter-PROJECT, tenant: hooli }
+spec: { type: password, version: VERSION, generate: true }
+---
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: messages-db, tenant: hooli, project: PROJECT, env: dev }
+spec: { model: relational, protocol: postgres, data_class: internal }
+---
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: counter, tenant: hooli, project: PROJECT, env: dev }
+spec: { model: kv, protocol: redis, data_class: internal, credential: { credential: counter-PROJECT } }
+---
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: guestbook, tenant: hooli, project: PROJECT, env: dev }
+spec:
+  source: { type: image, image: "docker.io/fuheng/guestbook:0.1.0-dev" }
+  ports: [ { name: http, port: 8080 } ]
+  health: { path: /healthz }
+  dependsOn: [ { kind: Data, name: messages-db }, { kind: Data, name: counter } ]
+---
+apiVersion: fuheng.dev/v0
+kind: Route
+metadata: { name: guestbook, tenant: hooli, project: PROJECT, env: dev }
+spec: { type: http, target: { app: guestbook, port: http }, http: { tls: { mode: auto } } }

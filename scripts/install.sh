@@ -136,7 +136,7 @@ say "内核、参考能力包、入口网关已部署（基础域名 $BASE_DOMAI
 
 # ---------- 5. 预拉数据库与缓存镜像，第一次建库时不用等下载 ----------
 if [ "${SKIP_PREPULL:-}" != 1 ]; then
-  for img in $(k3s kubectl -n fuheng-system get deploy pg-hosted kv-hosted -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].env[?(@.name=="PG_IMAGE")].value}{.spec.template.spec.containers[0].env[?(@.name=="KV_IMAGE")].value} {end}'); do
+  for img in $(k3s kubectl -n fuheng-system get deploy pg-hosted kv-hosted kv-garnet --ignore-not-found -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].env[?(@.name=="PG_IMAGE")].value}{.spec.template.spec.containers[0].env[?(@.name=="KV_IMAGE")].value} {end}'); do
     k3s ctr -n k8s.io images pull "$img" >/dev/null 2>&1 && say "已预拉 $img" || say "预拉 $img 失败（第一次建库时再下载）"
   done
 fi

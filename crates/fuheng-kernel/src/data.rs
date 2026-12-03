@@ -160,9 +160,16 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
         return Ok(Action::await_change());
     }
     let capability = format!("data.{}", data.spec.model);
-    let Some(mut provider) = ctx.providers.find(&capability, &data.spec.protocol).await? else {
-        let msg = format!("没有提供 {capability}（协议 {}）的能力包，请先安装", data.spec.protocol);
-        write(DataStatus { phase: Phase::Unsupported, message: Some(msg), ..base }).await?;
+    // 已交给过提供者的实例绑定在它上面：改登记表的默认值只影响新建的实例
+    let Some(mut provider) = ctx.providers.bound(cur.provider.as_deref(), &capability, &data.spec.protocol).await? else {
+        let (phase, msg) = match &cur.provider {
+            Some(p) => (
+                Phase::Failed,
+                format!("实例由能力包 {p} 创建，但它现在没有登记；请重新安装它，或删除这个 Data 后重建（会换到当前默认的能力包）"),
+            ),
+            None => (Phase::Unsupported, format!("没有提供 {capability}（协议 {}）的能力包，请先安装", data.spec.protocol)),
+        };
+        write(DataStatus { phase, message: Some(msg), ..base }).await?;
         return Ok(Action::requeue(Duration::from_secs(60)));
     };
     let base = DataStatus { provider: Some(provider.key.clone()), ..base };
@@ -343,7 +350,11 @@ async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<
         }
     };
     let owner = owner_of(data);
-    let provider = ctx.providers.find(&format!("data.{}", data.spec.model), &data.spec.protocol).await?;
+    // 只找创建它的提供者：交给别的能力包，它不认识这个实例，原实例会无人清理
+    let provider = match cur.provider.as_deref() {
+        Some(p) => ctx.providers.named(p).await?,
+        None => None,
+    };
     // 从没交给过提供者，或提供者已被移除：直接放行
     let (Some(mut provider), Some(owner), Some(_)) = (provider, owner, cur.provider.as_ref()) else {
         release().await?;

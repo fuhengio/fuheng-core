@@ -1532,6 +1532,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kv-garnet"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "fuheng-api",
+ "fuheng-proto",
+ "fuheng-provider-kit",
+ "k8s-openapi",
+ "kube",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "kv-hosted"
 version = "0.1.0-dev"
 dependencies = [

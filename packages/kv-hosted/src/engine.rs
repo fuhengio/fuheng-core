@@ -10,12 +10,9 @@ use std::{collections::HashMap, time::Duration};
 
 use fuheng_api::naming::project_namespace;
 use fuheng_proto::v0::{self as pb, error::Code, health_response::Status as HStatus};
-use fuheng_provider_kit::{Engine, Job, Kit, OpError, Placement, k8s};
+use fuheng_provider_kit::{Engine, Job, Kit, OpError, Placement, k8s, resp::Conn};
 
-use crate::{
-    cluster::{self, ADMIN_USER, APP_RULES, Account, ClusterSpec},
-    resp::Conn,
-};
+use crate::cluster::{self, ADMIN_USER, APP_RULES, Account, ClusterSpec};
 
 pub const PROVIDER: &str = "kv-hosted";
 const READY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
