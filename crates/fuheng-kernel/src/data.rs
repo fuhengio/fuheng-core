@@ -55,6 +55,12 @@ pub fn check_supported(data: &Data) -> Result<(), String> {
     if missing.is_empty() { Ok(()) } else { Err(format!("当前版本尚不支持：{}", missing.join("、"))) }
 }
 
+/// 回滚要求丢弃数据时，是否真的丢弃：只有这个 Data 自己新建的实例（编号 d-<UID>）才丢弃。
+/// 接回的实例编号属于先前那个 Data，里面是原有数据，回滚只释放、保留数据
+fn discards_data(data: &Data, inst: &str) -> bool {
+    data.annotations().contains_key(DISCARD_ANNOTATION) && inst == format!("d-{}", data.uid().unwrap_or_default())
+}
+
 fn instance_id(data: &Data) -> String {
     data.status.as_ref().and_then(|s| s.instance_id.clone()).unwrap_or_else(|| format!("d-{}", data.uid().unwrap_or_default()))
 }
@@ -473,7 +479,7 @@ async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<
             return Ok(Action::requeue(Duration::from_secs(2)));
         }
         if State::try_from(op.state) == Ok(State::Succeeded) {
-            if !data.annotations().contains_key(DISCARD_ANNOTATION) {
+            if !discards_data(data, inst) {
                 let r = released_of(data, inst, cur.provider.as_deref().unwrap_or_default());
                 let ns = data.namespace().unwrap_or_default();
                 patch_ns_annotation(
@@ -491,17 +497,24 @@ async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<
         write_status(&ctx.client, data, data.status.as_ref(), &deleting(msg, None)).await?;
         return Ok(Action::requeue(Duration::from_secs(30)));
     }
-    // 只有回滚删除"失败计划自己新建的数据对象"时，内核才会打上这个注解，此时连数据一起清掉
-    let discard = data.annotations().contains_key(DISCARD_ANNOTATION);
+    // 只有回滚删除"失败计划自己新建的数据对象"、且实例确是它新建的时，才连数据一起清掉
+    let discard = discards_data(data, inst);
     let req = pb::UninstallRequest {
-        context: context(format!("noplan/{inst}/delete/Uninstall"), &owner),
+        // 幂等键带上 Data 的 UID：同一实例被接回后再次释放是新的一次操作，不能拿上次的结果顶替
+        context: context(format!("noplan/{inst}/delete-{}/Uninstall", data.uid().unwrap_or_default()), &owner),
         instance: Some(pb::InstanceRef { instance_id: inst.to_string() }),
         keep_data: !discard,
     };
     match provider.client.uninstall(req).await {
         Ok(op) => {
             let op = op.into_inner();
-            let what = if discard { "正在移除回滚中新建的实例（连同数据）" } else { "正在释放实例（保留数据）" };
+            let what = if discard {
+                "正在移除回滚中新建的实例（连同数据）"
+            } else if data.annotations().contains_key(DISCARD_ANNOTATION) {
+                "回滚删除的是接回的原有实例：只释放，保留数据"
+            } else {
+                "正在释放实例（保留数据）"
+            };
             let st = deleting(what.into(), Some(OperationRef { id: op.id, method: "Uninstall".into() }));
             write_status(&ctx.client, data, data.status.as_ref(), &st).await?;
             Ok(Action::requeue(Duration::from_secs(1)))
@@ -513,6 +526,22 @@ async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_never_discards_adopted_instance() {
+        let mut d = data("model: relational
+protocol: postgres
+data_class: internal
+");
+        d.metadata.uid = Some("u1".into());
+        // 没有丢弃标记：一律保留
+        assert!(!discards_data(&d, "d-u1"));
+        d.metadata.annotations = Some(std::collections::BTreeMap::from([(DISCARD_ANNOTATION.into(), "plan-x".into())]));
+        // 本对象新建的实例：丢弃
+        assert!(discards_data(&d, "d-u1"));
+        // 接回的实例（编号属于先前的 Data）：保留
+        assert!(!discards_data(&d, "d-old-uid"));
+    }
 
     fn data(y: &str) -> Data {
         Data::new("orders", serde_yaml::from_str(y).unwrap())

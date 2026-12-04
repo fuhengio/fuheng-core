@@ -96,6 +96,7 @@ fn resource_of(api_version: &str, kind: &str) -> Result<(ApiResource, bool)> {
         "Deployment" => ("deployments", true),
         "Service" => ("services", true),
         "ConfigMap" => ("configmaps", true),
+        "NetworkPolicy" => ("networkpolicies", true),
         "ValidatingAdmissionPolicy" => ("validatingadmissionpolicies", false),
         "ValidatingAdmissionPolicyBinding" => ("validatingadmissionpolicybindings", false),
         "CustomResourceDefinition" => ("customresourcedefinitions", false),
@@ -145,6 +146,16 @@ where
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// 已经装在集群里的能力包当前用的镜像；没装返回 None
+async fn installed_image(client: &Client, name: &str) -> Result<Option<String>> {
+    let deploys: Api<Deployment> = Api::namespaced(client.clone(), "fuheng-system");
+    let Some(d) = deploys.get_opt(name).await? else {
+        return Ok(None);
+    };
+    let v = serde_json::to_value(&d)?;
+    Ok(v.pointer("/spec/template/spec/containers/0/image").and_then(|i| i.as_str()).map(String::from))
 }
 
 async fn wait_deployment(client: &Client, name: &str) -> Result<()> {
@@ -201,7 +212,18 @@ pub async fn install(client: &Client, images: &Images, crds_only: bool, no_packa
         println!("  {}", apply(client, &d, "fuheng-install").await?);
     }
     if !no_packages {
-        for (name, text, placeholder, image) in chosen_packages(images)? {
+        let chosen = chosen_packages(images)?;
+        let mut packages = Vec::new();
+        for (name, text, placeholder) in PACKAGES {
+            if let Some((.., image)) = chosen.iter().find(|(n, ..)| n == name) {
+                packages.push((*name, *text, *placeholder, image.clone()));
+            } else if let Some(image) = installed_image(client, name).await? {
+                // 之前装过、这次没选的能力包：镜像不动，清单照新版更新（权限、网络策略标签等），
+                // 否则它管理的实例会因为清单过时而调不通或失去保护
+                packages.push((*name, *text, *placeholder, image));
+            }
+        }
+        for (name, text, placeholder, image) in packages {
             println!("安装参考能力包 {name}（镜像 {image}）");
             for d in docs(&text.replace(placeholder, &image))? {
                 println!("  {}", apply(client, &d, &format!("fuheng-install-{name}")).await?);
@@ -227,7 +249,7 @@ mod tests {
             resource_of(d[0]["apiVersion"].as_str().unwrap(), d[0]["kind"].as_str().unwrap()).unwrap();
         }
         let k = docs(KERNEL_MANIFEST).unwrap();
-        assert_eq!(k.len(), 6);
+        assert_eq!(k.len(), 7);
         for d in &k {
             resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
         }

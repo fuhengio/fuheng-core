@@ -36,6 +36,7 @@ pub fn placement_for(job: &Job) -> Placement {
         database: format!("db_{}", k8s::short_hash(&job.instance, 12)),
         username: String::new(),
         secret_ref: job.secret_ref.clone(),
+        tenant: job.tenant.clone(),
     }
 }
 

@@ -14,6 +14,10 @@ kind: ClusterRole
 metadata:
   name: fuheng-pg-hosted
 rules:
+  # 核实调用方是内核（生命周期接口只接受内核）
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
   - apiGroups: [apps]
     resources: [statefulsets]
     verbs: [get, list, watch, create, patch, update, delete]
@@ -72,6 +76,8 @@ spec:
       labels:
         app.kubernetes.io/name: pg-hosted
         app.kubernetes.io/part-of: fuheng
+        # 只有内核能访问（deploy/kernel.yaml 的 NetworkPolicy fuheng-providers）
+        fuheng.dev/role: provider
     spec:
       serviceAccountName: pg-hosted
       securityContext:

@@ -27,6 +27,7 @@ pub fn placement_for(job: &Job) -> Placement {
         database: String::new(),
         username: String::new(),
         secret_ref: job.secret_ref.clone(),
+        tenant: job.tenant.clone(),
     }
 }
 

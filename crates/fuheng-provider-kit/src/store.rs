@@ -31,6 +31,9 @@ pub struct Placement {
     pub database: String,
     pub username: String,
     pub secret_ref: String,
+    /// 创建实例的租户；之后的操作必须来自同一租户。早期登记的实例没有这一项
+    #[serde(default)]
+    pub tenant: String,
 }
 
 impl Placement {

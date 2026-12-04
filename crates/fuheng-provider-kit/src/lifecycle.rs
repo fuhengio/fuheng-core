@@ -13,11 +13,13 @@ use std::{collections::HashMap, sync::Arc};
 use fuheng_proto::v0::{
     self as pb, error::Code, health_response::Status as HStatus, operation::State, provider_lifecycle_server::ProviderLifecycleServer,
 };
+use fuheng_api::naming::{project_namespace, tenant_namespace};
 use kube::Client;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 use crate::{
+    auth::Auth,
     k8s::{read_account, short_hash},
     store::{Admit, Job, OpError, OpRecord, Placement, Store, new_id},
 };
@@ -63,11 +65,12 @@ pub trait Engine: Send + Sync + 'static {
 pub struct Provider<E> {
     kit: Arc<Kit>,
     engine: Arc<E>,
+    auth: Arc<Auth>,
 }
 
 impl<E> Clone for Provider<E> {
     fn clone(&self) -> Self {
-        Provider { kit: self.kit.clone(), engine: self.engine.clone() }
+        Provider { kit: self.kit.clone(), engine: self.engine.clone(), auth: self.auth.clone() }
     }
 }
 
@@ -98,6 +101,24 @@ fn job(method: &str, ctx: &pb::OperationContext, instance: &str) -> Job {
         resources: Default::default(),
         keep_data: true,
     }
+}
+
+/// 实例只能由创建它的租户操作。旧版本登记的实例没有记租户，不核对
+fn owned_by(p: &Placement, job: &Job) -> Result<(), OpError> {
+    if !p.tenant.is_empty() && p.tenant != job.tenant {
+        return Err(OpError::new(Code::InvalidArgument, format!("实例 {} 不属于租户 {}", job.instance, job.tenant)));
+    }
+    Ok(())
+}
+
+/// 凭证只能取自请求租户自己的命名空间：租户级（f-<租户>）或实例所在的项目环境
+fn secret_in_scope(job: &Job) -> Result<(), OpError> {
+    let ns = fuheng_api::keystore::parse_secret_ref(&job.secret_ref).map(|(ns, _)| ns).unwrap_or_default();
+    let allowed = [tenant_namespace(&job.tenant), project_namespace(&job.tenant, &job.project, &job.env)];
+    if !allowed.iter().any(|a| a == ns) {
+        return Err(OpError::new(Code::InvalidArgument, format!("凭证 {} 不在租户 {} 的范围内", job.secret_ref, job.tenant)));
+    }
+    Ok(())
 }
 
 fn instance_of(i: &Option<pb::InstanceRef>) -> String {
@@ -153,9 +174,13 @@ impl<E: Engine> Provider<E> {
             "Install" | "Configure" => {
                 let mut p = match (job.method.as_str(), kit.store.placement(&job.instance).await) {
                     ("Configure", None) => return Err(OpError::new(Code::PreconditionFailed, "实例不存在，请先 Install")),
-                    (_, Some(old)) => Placement { secret_ref: job.secret_ref.clone(), ..old },
-                    (_, None) => self.engine.placement_for(job),
+                    (_, Some(old)) => {
+                        owned_by(&old, job)?;
+                        Placement { secret_ref: job.secret_ref.clone(), ..old }
+                    }
+                    (_, None) => Placement { tenant: job.tenant.clone(), ..self.engine.placement_for(job) },
                 };
+                secret_in_scope(job)?;
                 self.engine.validate(job)?;
                 let (user, password) = read_account(&kit.client, &job.secret_ref).await?;
                 if !p.username.is_empty() && p.username != user {
@@ -168,12 +193,14 @@ impl<E: Engine> Provider<E> {
             }
             "Start" => {
                 let p = self.known(&job.instance).await?;
+                owned_by(&p, job)?;
                 let (_, password) = read_account(&kit.client, &p.secret_ref).await?;
                 self.engine.start(kit, &p, &password).await?;
                 Ok(self.engine.outputs(&p))
             }
             "Stop" => {
                 let p = self.known(&job.instance).await?;
+                owned_by(&p, job)?;
                 self.engine.stop(kit, &p).await?;
                 Ok(self.engine.outputs(&p))
             }
@@ -181,6 +208,7 @@ impl<E: Engine> Provider<E> {
                 let Some(p) = kit.store.placement(&job.instance).await else {
                     return Ok(HashMap::new()); // 已经不在了
                 };
+                owned_by(&p, job)?;
                 self.engine.uninstall(kit, &p, job.keep_data).await?;
                 kit.store.set_placement(&job.instance, None).await;
                 Ok(HashMap::from([("kept_data".into(), job.keep_data.to_string())]))
@@ -192,11 +220,13 @@ impl<E: Engine> Provider<E> {
 
 #[tonic::async_trait]
 impl<E: Engine> pb::provider_lifecycle_server::ProviderLifecycle for Provider<E> {
-    async fn describe(&self, _r: Request<pb::DescribeRequest>) -> Result<Response<pb::DescribeResponse>, Status> {
+    async fn describe(&self, r: Request<pb::DescribeRequest>) -> Result<Response<pb::DescribeResponse>, Status> {
+        self.auth.check(r.metadata()).await?;
         Ok(Response::new(self.engine.describe()))
     }
 
     async fn install(&self, r: Request<pb::InstallRequest>) -> Result<Response<pb::Operation>, Status> {
+        self.auth.check(r.metadata()).await?;
         let r = r.into_inner();
         let ctx = match ctx_of(&r.context) {
             Ok(c) => c,
@@ -222,6 +252,7 @@ impl<E: Engine> pb::provider_lifecycle_server::ProviderLifecycle for Provider<E>
     }
 
     async fn configure(&self, r: Request<pb::ConfigureRequest>) -> Result<Response<pb::Operation>, Status> {
+        self.auth.check(r.metadata()).await?;
         let r = r.into_inner();
         let ctx = match ctx_of(&r.context) {
             Ok(c) => c,
@@ -234,6 +265,7 @@ impl<E: Engine> pb::provider_lifecycle_server::ProviderLifecycle for Provider<E>
     }
 
     async fn start(&self, r: Request<pb::InstanceRequest>) -> Result<Response<pb::Operation>, Status> {
+        self.auth.check(r.metadata()).await?;
         let r = r.into_inner();
         let ctx = match ctx_of(&r.context) {
             Ok(c) => c,
@@ -243,6 +275,7 @@ impl<E: Engine> pb::provider_lifecycle_server::ProviderLifecycle for Provider<E>
     }
 
     async fn stop(&self, r: Request<pb::StopRequest>) -> Result<Response<pb::Operation>, Status> {
+        self.auth.check(r.metadata()).await?;
         let r = r.into_inner();
         let ctx = match ctx_of(&r.context) {
             Ok(c) => c,
@@ -252,6 +285,7 @@ impl<E: Engine> pb::provider_lifecycle_server::ProviderLifecycle for Provider<E>
     }
 
     async fn uninstall(&self, r: Request<pb::UninstallRequest>) -> Result<Response<pb::Operation>, Status> {
+        self.auth.check(r.metadata()).await?;
         let r = r.into_inner();
         let ctx = match ctx_of(&r.context) {
             Ok(c) => c,
@@ -263,6 +297,7 @@ impl<E: Engine> pb::provider_lifecycle_server::ProviderLifecycle for Provider<E>
     }
 
     async fn health(&self, r: Request<pb::HealthRequest>) -> Result<Response<pb::HealthResponse>, Status> {
+        self.auth.check(r.metadata()).await?;
         let instance = instance_of(&r.into_inner().instance);
         let reply =
             |status: HStatus, detail: String| Ok(Response::new(pb::HealthResponse { status: status as i32, detail, replicas: vec![] }));
@@ -277,6 +312,7 @@ impl<E: Engine> pb::provider_lifecycle_server::ProviderLifecycle for Provider<E>
     }
 
     async fn get_operation(&self, r: Request<pb::GetOperationRequest>) -> Result<Response<pb::Operation>, Status> {
+        self.auth.check(r.metadata()).await?;
         let id = r.into_inner().operation_id;
         self.kit.store.get(&id).await.map(Response::new).ok_or_else(|| Status::not_found(format!("没有操作 {id}")))
     }
@@ -335,7 +371,8 @@ pub async fn serve<E: Engine>(engine: E, state: &str, manager: &str, banner: &st
         .init();
     let client = Client::try_default().await?;
     let (store, resume) = Store::load(client.clone(), state, manager).await?;
-    let provider = Provider { kit: Arc::new(Kit { client, store }), engine: Arc::new(engine) };
+    let auth = Arc::new(Auth::new(client.clone()));
+    let provider = Provider { kit: Arc::new(Kit { client, store }), engine: Arc::new(engine), auth };
     // 适配器重启前没做完的操作接着做（契约 L3）；各步骤都可重复执行
     for rec in resume {
         info!(op = %rec.id, method = %rec.job.method, "续跑重启前未完成的操作");
@@ -350,4 +387,43 @@ pub async fn serve<E: Engine>(engine: E, state: &str, manager: &str, banner: &st
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn j(tenant: &str, secret_ref: &str) -> Job {
+        let ctx = pb::OperationContext { tenant: tenant.into(), project: "shop".into(), env: "dev".into(), ..Default::default() };
+        let mut j = job("Install", &ctx, "d-1");
+        j.secret_ref = secret_ref.into();
+        j
+    }
+
+    #[test]
+    fn only_owner_tenant_may_operate() {
+        let p = |t: &str| Placement {
+            dedicated: true,
+            namespace: "f-acme-shop-dev".into(),
+            cluster: "pg-1".into(),
+            database: String::new(),
+            username: String::new(),
+            secret_ref: String::new(),
+            tenant: t.into(),
+        };
+        assert!(owned_by(&p("acme"), &j("acme", "")).is_ok());
+        assert!(owned_by(&p("acme"), &j("globex", "")).is_err());
+        // 早期登记的实例没有租户，不核对
+        assert!(owned_by(&p(""), &j("globex", "")).is_ok());
+    }
+
+    #[test]
+    fn secret_must_be_in_tenant_scope() {
+        assert!(secret_in_scope(&j("acme", "f-acme/fuheng-cred-x")).is_ok());
+        assert!(secret_in_scope(&j("acme", "f-acme-shop-dev/x")).is_ok());
+        assert!(secret_in_scope(&j("acme", "f-globex/fuheng-cred-x")).is_err());
+        assert!(secret_in_scope(&j("acme", "f-acme-shop-prod/x")).is_err());
+        assert!(secret_in_scope(&j("acme", "kube-system/x")).is_err());
+        assert!(secret_in_scope(&j("acme", "garbage")).is_err());
+    }
 }

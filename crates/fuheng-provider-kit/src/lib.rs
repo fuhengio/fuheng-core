@@ -4,6 +4,7 @@
 //! 写托管级能力包的公共部分。一个能力包只需实现 [`Engine`]（建集群、建账号、健康检查），
 //! 操作登记与续跑、幂等、同一实例串行、生命周期接口的其余方法都在这里。
 
+pub mod auth;
 pub mod k8s;
 pub mod lifecycle;
 #[cfg(feature = "resp")]

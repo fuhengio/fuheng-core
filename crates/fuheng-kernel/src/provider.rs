@@ -21,11 +21,28 @@ use fuheng_proto::v0::provider_lifecycle_client::ProviderLifecycleClient;
 use k8s_openapi::api::core::v1::ConfigMap;
 use kube::{Api, Client};
 use tokio::sync::Mutex;
-use tonic::transport::{Channel, Endpoint};
+use tonic::{
+    Request, Status,
+    service::interceptor::InterceptedService,
+    transport::{Channel, Endpoint},
+};
 
 pub const REGISTRY: &str = "fuheng-providers";
 pub const REGISTRY_NAMESPACE: &str = "fuheng-system";
 const PROVIDER_PREFIX: &str = "providers.";
+/// 内核服务账号的投射令牌（受众 fuheng-provider），每次调用能力包时带上，能力包据此确认调用方是内核。
+/// kubelet 会定期轮换文件内容，所以每次现读
+const PROVIDER_TOKEN: &str = "/var/run/secrets/fuheng/provider/token";
+
+type Attach = fn(Request<()>) -> Result<Request<()>, Status>;
+pub type Lifecycle = ProviderLifecycleClient<InterceptedService<Channel, Attach>>;
+
+fn attach_token(mut r: Request<()>) -> Result<Request<()>, Status> {
+    let token = std::fs::read_to_string(PROVIDER_TOKEN).map_err(|e| Status::unauthenticated(format!("读不到调用能力包用的令牌 {PROVIDER_TOKEN}：{e}")))?;
+    let value = format!("Bearer {}", token.trim()).parse().map_err(|_| Status::unauthenticated("调用能力包用的令牌格式不对"))?;
+    r.metadata_mut().insert("authorization", value);
+    Ok(r)
+}
 
 pub struct Providers {
     client: Client,
@@ -36,7 +53,7 @@ pub struct Providers {
 pub struct Found {
     /// 能力包名，写进 Data 的状态，实例从此绑定在它上面
     pub key: String,
-    pub client: ProviderLifecycleClient<Channel>,
+    pub client: Lifecycle,
 }
 
 fn is_address(v: &str) -> bool {
@@ -78,7 +95,7 @@ impl Providers {
                 c
             }
         };
-        Some(Found { key, client: ProviderLifecycleClient::new(channel) })
+        Some(Found { key, client: ProviderLifecycleClient::with_interceptor(channel, attach_token as Attach) })
     }
 
     /// 新建实例时用的提供者：按能力和协议查默认值；没有登记返回 None

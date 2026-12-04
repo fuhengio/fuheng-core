@@ -145,3 +145,38 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+          volumeMounts:
+            - name: provider-token
+              mountPath: /var/run/secrets/fuheng/provider
+              readOnly: true
+      volumes:
+        # 调用能力包时出示的令牌：受众限定为能力包，能力包拿到它也不能冒充内核访问 K8s API
+        - name: provider-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: fuheng-provider
+                  expirationSeconds: 3600
+                  path: token
+---
+# 能力包的生命周期接口只放行内核。能力包有建实例、删数据、读凭证的权限，
+# 租户的 Pod 能连上就能借它的手越权（能力包另外用 TokenReview 核实调用方，两道防线互不依赖）。
+# 能力包的 Pod 带上标签 fuheng.dev/role: provider 即受此约束
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fuheng-providers
+  namespace: fuheng-system
+spec:
+  podSelector:
+    matchLabels:
+      fuheng.dev/role: provider
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: fuheng-kernel
+      ports:
+        - port: 50051
+          protocol: TCP
