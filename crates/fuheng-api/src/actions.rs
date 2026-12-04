@@ -19,6 +19,15 @@ pub struct ActionClass {
     pub plan_required: bool,
     pub approval: String,
     pub reversibility: String,
+    /// 不走计划的动作的频率上限（KN-09）
+    #[serde(default)]
+    pub bounds: Option<Bounds>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Bounds {
+    #[serde(default)]
+    pub max_per_object_per_hour: Option<u32>,
 }
 
 #[derive(Deserialize, Clone, Debug)]

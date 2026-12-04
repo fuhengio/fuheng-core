@@ -9,7 +9,7 @@ metadata:
   name: fuheng-gateway
   namespace: fuheng-system
 ---
-# 只读：Route（取内核解析好的域名、后端和证书位置）与证书 Secret
+# 只读：Route（取内核解析好的域名、后端和证书位置）、证书 Secret、证书验证令牌
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -21,6 +21,11 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get]
+  # 公共证书机构的 HTTP-01 验证令牌（内核写入）
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [fuheng-acme-challenges]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

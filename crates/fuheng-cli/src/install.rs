@@ -3,7 +3,10 @@
 
 //! fuheng install：安装契约 CRD 和内核。CRD 与部署清单在编译时打包进命令行。
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use k8s_openapi::{api::apps::v1::Deployment, apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition};
@@ -32,6 +35,35 @@ pub struct Images {
     pub base_domain: String,
     /// 新建缓存实例默认用哪个能力包（已有实例仍由创建它的能力包管理）
     pub kv_provider: String,
+    pub acme: AcmeArgs,
+}
+
+/// 公网域名自动证书的设置；各项为 None 时沿用集群里已有的值
+#[derive(Default)]
+pub struct AcmeArgs {
+    pub directory: Option<String>,
+    pub email: Option<String>,
+    pub ca_cert: Option<String>,
+}
+
+/// fuheng-config 里的 ACME 设置：命令行给了就用命令行的，没给就沿用已有的；目录写 off 时全部清除
+fn acme_settings(args: &AcmeArgs, existing: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let dir = match args.directory.as_deref().map(str::trim) {
+        Some("off") => return out,
+        Some("letsencrypt") => Some("https://acme-v02.api.letsencrypt.org/directory".to_string()),
+        Some("letsencrypt-staging") => Some("https://acme-staging-v02.api.letsencrypt.org/directory".to_string()),
+        Some(d) => Some(d.to_string()),
+        None => existing.get("acmeDirectory").cloned(),
+    };
+    let Some(dir) = dir.filter(|d| !d.is_empty()) else { return out };
+    out.insert("acmeDirectory".into(), dir);
+    for (key, given) in [("acmeEmail", &args.email), ("acmeCaCert", &args.ca_cert)] {
+        if let Some(v) = given.clone().or_else(|| existing.get(key).cloned()).filter(|v| !v.trim().is_empty()) {
+            out.insert(key.into(), v);
+        }
+    }
+    out
 }
 
 /// 契约 CRD，来自 contract/crds（scripts/sync-contract.sh 同步）
@@ -199,9 +231,20 @@ pub async fn install(client: &Client, images: &Images, crds_only: bool, no_packa
         println!("  {}", apply(client, &d, "fuheng-install").await?);
     }
     wait_deployment(client, "fuheng-kernel").await?;
+    let existing = Api::<k8s_openapi::api::core::v1::ConfigMap>::namespaced(client.clone(), "fuheng-system")
+        .get_opt("fuheng-config")
+        .await?
+        .and_then(|c| c.data)
+        .unwrap_or_default();
+    let mut data = acme_settings(&images.acme, &existing);
+    let acme_note = match data.get("acmeDirectory") {
+        Some(d) => format!("；公网域名的证书向 {d} 申请"),
+        None => "；未配置公共证书机构，证书由平台签发".into(),
+    };
+    data.insert("baseDomain".into(), images.base_domain.clone());
     let cfg = serde_json::json!({ "apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": { "name": "fuheng-config", "namespace": "fuheng-system" }, "data": { "baseDomain": images.base_domain } });
-    println!("  {}（基础域名 {}）", apply(client, &cfg, "fuheng-install").await?, images.base_domain);
+        "metadata": { "name": "fuheng-config", "namespace": "fuheng-system" }, "data": data });
+    println!("  {}（基础域名 {}{acme_note}）", apply(client, &cfg, "fuheng-install").await?, images.base_domain);
     println!("部署入口网关（镜像 {}）", images.gateway);
     for d in docs(&GATEWAY_MANIFEST.replace("GATEWAY_IMAGE", &images.gateway))? {
         println!("  {}", apply(client, &d, "fuheng-install").await?);
@@ -249,7 +292,7 @@ mod tests {
             resource_of(d[0]["apiVersion"].as_str().unwrap(), d[0]["kind"].as_str().unwrap()).unwrap();
         }
         let k = docs(KERNEL_MANIFEST).unwrap();
-        assert_eq!(k.len(), 8);
+        assert_eq!(k.len(), 9);
         for d in &k {
             resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
         }
@@ -281,7 +324,20 @@ mod tests {
             gateway: "g".into(),
             base_domain: "fuheng.local".into(),
             kv_provider: kv_provider.into(),
+            acme: AcmeArgs::default(),
         }
+    }
+
+    #[test]
+    fn acme_settings_kept_unless_changed() {
+        let none = AcmeArgs::default();
+        let had = BTreeMap::from([("acmeDirectory".to_string(), "https://x/dir".to_string()), ("acmeEmail".to_string(), "a@b".to_string())]);
+        assert_eq!(acme_settings(&none, &had), had, "重装不带参数时沿用");
+        let off = AcmeArgs { directory: Some("off".into()), ..Default::default() };
+        assert!(acme_settings(&off, &had).is_empty());
+        let le = AcmeArgs { directory: Some("letsencrypt".into()), ..Default::default() };
+        assert_eq!(acme_settings(&le, &BTreeMap::new())["acmeDirectory"], "https://acme-v02.api.letsencrypt.org/directory");
+        assert!(acme_settings(&none, &BTreeMap::new()).is_empty());
     }
 
     #[test]

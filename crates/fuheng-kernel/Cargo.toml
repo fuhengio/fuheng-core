@@ -18,7 +18,9 @@ futures.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
 rand.workspace = true
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 rcgen = { version = "0.14", features = ["x509-parser"] }
+x509-parser = "0.18"
 time = "0.3"
 serde.workspace = true
 serde_json.workspace = true

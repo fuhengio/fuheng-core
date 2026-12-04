@@ -1,0 +1,25 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 自愈测试用：页面放在 Pod 级的 /dev/shm 里，容器重启后仍在。
+# 测试时写入 /dev/shm/broken 并删掉页面，模拟"容器重启修不好、换一个新 Pod 才能好"的卡死
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: stuck, tenant: acme, project: shop, env: dev }
+spec:
+  source:
+    type: image
+    image: "docker.io/library/nginx:1.27-alpine"
+    command:
+      - sh
+      - -c
+      - >-
+        mkdir -p /dev/shm/www;
+        [ -e /dev/shm/broken ] || echo ok > /dev/shm/www/index.html;
+        sed -i 's#/usr/share/nginx/html#/dev/shm/www#' /etc/nginx/conf.d/default.conf;
+        exec nginx -g 'daemon off;'
+  ports:
+    - { name: http, port: 80 }
+  health: { path: /, startupTimeout: 10s }
+  resources: { cpu: 50m, memory: 32Mi }
+  gracefulShutdown: 1s

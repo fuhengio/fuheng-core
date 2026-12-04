@@ -6,6 +6,7 @@
 //! 协调计划与三类对象：Plan（生成、审批、执行、回滚）、Credential（落到密钥库）、
 //! Data（经能力提供者创建）、App（等依赖就绪、注入连接信息，再创建工作负载）。
 
+mod acme;
 mod app;
 mod ca;
 mod common;
@@ -15,6 +16,7 @@ mod deps;
 mod plan;
 mod provider;
 mod quota;
+mod recover;
 mod route;
 mod status;
 mod tenancy;

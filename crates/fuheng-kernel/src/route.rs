@@ -25,7 +25,7 @@ use kube::{
 };
 
 use crate::{
-    ca,
+    acme, ca,
     common::{Ctx, Error, owner_of, write_status},
     plan::{parse_rfc3339, rfc3339, unix_now},
 };
@@ -35,6 +35,9 @@ pub const CONFIG: &str = "fuheng-config";
 pub const DEFAULT_BASE_DOMAIN: &str = "fuheng.local";
 const TLS_HOST: &str = "fuheng.dev/tls-host";
 const TLS_NOT_AFTER: &str = "fuheng.dev/tls-not-after";
+const TLS_ISSUER: &str = "fuheng.dev/tls-issuer";
+const PLATFORM_CA: &str = "platform-ca";
+const ACME: &str = "acme";
 
 /// 当前版本做不到的写法
 pub fn check_supported(r: &Route) -> Result<(), String> {
@@ -83,15 +86,21 @@ fn tls_secret(route: &Route, data: BTreeMap<String, String>, annotations: BTreeM
     }
 }
 
-/// 备好证书。Ok(状态) 或 Err(还不能就绪的原因)
-async fn ensure_tls(ctx: &Ctx, route: &Route, host: &str, tenant: &str) -> Result<Result<Option<TlsStatus>, String>, Error> {
+/// 备好证书。Ok((状态, 提示)) 或 Err(还不能就绪的原因)。
+/// 提示用于"公共证书暂时申请不到、先用平台证书"这类可用但需要人留意的情形
+async fn ensure_tls(
+    ctx: &Ctx,
+    route: &Route,
+    host: &str,
+    tenant: &str,
+) -> Result<Result<(Option<TlsStatus>, Option<String>), String>, Error> {
     let mode = route.spec.tls_mode().to_string();
     let ns = route.namespace().unwrap_or_default();
     let name = tls_secret_name(&route.name_any());
     let secrets: Api<Secret> = Api::namespaced(ctx.client.clone(), &ns);
     let apply = PatchParams::apply(KERNEL_MANAGER).force();
     match mode.as_str() {
-        "none" => Ok(Ok(None)),
+        "none" => Ok(Ok((None, None))),
         "custom" => {
             let Some(c) = route.spec.http.as_ref().and_then(|h| h.tls.as_ref()).and_then(|t| t.certificate.clone()) else {
                 return Ok(Err("tls.mode 为 custom 时必须引用证书".into()));
@@ -107,22 +116,64 @@ async fn ensure_tls(ctx: &Ctx, route: &Route, host: &str, tenant: &str) -> Resul
             };
             let s = tls_secret(route, BTreeMap::from([("tls.crt".into(), crt), ("tls.key".into(), key)]), BTreeMap::new());
             secrets.patch(&name, &apply, &Patch::Apply(&s)).await?;
-            Ok(Ok(Some(TlsStatus { mode, secret: Some(name), issuer: Some("custom".into()), not_after: None })))
+            Ok(Ok((Some(TlsStatus { mode, secret: Some(name), issuer: Some("custom".into()), not_after: None }), None)))
         }
         _ => {
             let now = unix_now();
-            // 已有证书且域名一致、离到期还远：不动
+            // 公网域名且部署了 ACME 时向公共证书机构申请；否则由平台证书机构签发
+            let acme_cfg = if acme::eligible(host) { acme::config(&ctx.client).await? } else { None };
+            let want = if acme_cfg.is_some() { ACME } else { PLATFORM_CA };
+            let status = |issuer: &str, not_after: Option<i64>| TlsStatus {
+                mode: mode.clone(),
+                secret: Some(name.clone()),
+                issuer: Some(issuer.to_string()),
+                not_after: not_after.map(rfc3339),
+            };
+            // 已有的、域名一致且还没过期的证书
+            let mut current: Option<(String, i64)> = None;
             if let Some(cur) = secrets.get_opt(&name).await? {
                 let a = cur.annotations();
                 let not_after = a.get(TLS_NOT_AFTER).and_then(|t| parse_rfc3339(t));
-                if a.get(TLS_HOST).map(String::as_str) == Some(host) && not_after.is_some_and(|t| t - now > ca::RENEW_BEFORE_DAYS * 86400) {
-                    return Ok(Ok(Some(TlsStatus {
-                        mode,
-                        secret: Some(name),
-                        issuer: Some("platform-ca".into()),
-                        not_after: not_after.map(rfc3339),
-                    })));
+                if a.get(TLS_HOST).map(String::as_str) == Some(host)
+                    && let Some(t) = not_after.filter(|t| *t > now)
+                {
+                    current = Some((a.get(TLS_ISSUER).cloned().unwrap_or_else(|| PLATFORM_CA.into()), t));
                 }
+            }
+            // 来源对、离到期还远：不用动
+            if let Some((issuer, t)) = &current
+                && issuer == want
+                && t - now > ca::RENEW_BEFORE_DAYS * 86400
+            {
+                return Ok(Ok((Some(status(issuer, Some(*t))), None)));
+            }
+            let mut note = None;
+            if let Some(cfg) = &acme_cfg {
+                match acme::backing_off(host, now) {
+                    Some(m) => note = Some(m),
+                    None => match acme::issue_tracked(&ctx.client, cfg, host, now).await {
+                        Ok((chain, key, not_after)) => {
+                            let s = tls_secret(
+                                route,
+                                BTreeMap::from([("tls.crt".into(), chain), ("tls.key".into(), key)]),
+                                BTreeMap::from([
+                                    (TLS_HOST.into(), host.to_string()),
+                                    (TLS_NOT_AFTER.into(), rfc3339(not_after)),
+                                    (TLS_ISSUER.into(), ACME.into()),
+                                ]),
+                            );
+                            secrets.patch(&name, &apply, &Patch::Apply(&s)).await?;
+                            return Ok(Ok((Some(status(ACME, Some(not_after))), None)));
+                        }
+                        Err(m) => note = Some(m),
+                    },
+                }
+                // 公共证书暂时拿不到：已有还没过期的证书（包括快到期的公共证书）就继续用，没有就先签一张平台证书，入口不至于不可用
+                if let Some((issuer, t)) = &current {
+                    let note = note.map(|m| if issuer == ACME { format!("{m}；继续使用现有证书") } else { format!("{m}；暂用平台证书，浏览器会提示不受信任") });
+                    return Ok(Ok((Some(status(issuer, Some(*t))), note)));
+                }
+                note = note.map(|m| format!("{m}；暂用平台证书，浏览器会提示不受信任"));
             }
             let (ca_cert, ca_key) = match ca::ensure(&ctx.client, now).await? {
                 Ok(v) => v,
@@ -135,10 +186,14 @@ async fn ensure_tls(ctx: &Ctx, route: &Route, host: &str, tenant: &str) -> Resul
             let s = tls_secret(
                 route,
                 BTreeMap::from([("tls.crt".into(), chain), ("tls.key".into(), key)]),
-                BTreeMap::from([(TLS_HOST.into(), host.to_string()), (TLS_NOT_AFTER.into(), rfc3339(not_after))]),
+                BTreeMap::from([
+                    (TLS_HOST.into(), host.to_string()),
+                    (TLS_NOT_AFTER.into(), rfc3339(not_after)),
+                    (TLS_ISSUER.into(), PLATFORM_CA.into()),
+                ]),
             );
             secrets.patch(&name, &apply, &Patch::Apply(&s)).await?;
-            Ok(Ok(Some(TlsStatus { mode, secret: Some(name), issuer: Some("platform-ca".into()), not_after: Some(rfc3339(not_after)) })))
+            Ok(Ok((Some(status(PLATFORM_CA, Some(not_after))), note)))
         }
     }
 }
@@ -196,7 +251,7 @@ pub async fn reconcile(route: Arc<Route>, ctx: Arc<Ctx>) -> Result<Action, Error
     let backend = Backend { service: format!("{}.{ns}.svc", target.app), port: port.port as i64 };
     let base = RouteStatus { backend: Some(backend), ..base };
 
-    let tls = match ensure_tls(&ctx, &route, &host, &owner.tenant).await? {
+    let (tls, tls_note) = match ensure_tls(&ctx, &route, &host, &owner.tenant).await? {
         Ok(t) => t,
         Err(wait) => {
             write(RouteStatus { phase: Phase::Progressing, message: Some(wait), ..base }).await?;
@@ -210,7 +265,7 @@ pub async fn reconcile(route: Arc<Route>, ctx: Arc<Ctx>) -> Result<Action, Error
     let app_ready = app.status.as_ref().is_some_and(|s| s.phase == Phase::Running) || serving(&ctx, &ns, &target.app).await?;
     let st = RouteStatus {
         phase: if app_ready { Phase::Running } else { Phase::Progressing },
-        message: (!app_ready).then(|| format!("入口已配置，等待 App {} 就绪", target.app)),
+        message: if app_ready { tls_note.clone() } else { Some(format!("入口已配置，等待 App {} 就绪", target.app)) },
         url: Some(format!("{scheme}://{host}{path}")),
         tls,
         ..base
@@ -218,7 +273,8 @@ pub async fn reconcile(route: Arc<Route>, ctx: Arc<Ctx>) -> Result<Action, Error
     let running = st.phase == Phase::Running;
     write(st).await?;
     // 证书续期与应用状态都要定期回看
-    Ok(Action::requeue(Duration::from_secs(if running { 3600 } else { 5 })))
+    // 公共证书暂时没申请到时，过了退避期再试
+    Ok(Action::requeue(Duration::from_secs(if !running { 5 } else if tls_note.is_some() { 300 } else { 3600 })))
 }
 
 /// 描述里指定的域名能不能用：不能落在平台分给其他租户的子域名下，也不能和别的入口重复

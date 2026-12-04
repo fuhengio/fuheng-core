@@ -70,7 +70,7 @@ bash scripts/e2e-iteration4.sh
 
 | 限制 | 计划 |
 |---|---|
-| 公网域名还不能自动申请证书（ACME） | 在云服务器上有公网域名时实现；目前 `tls.mode: auto` 一律由平台根证书签发，浏览器需先信任它（`fuheng ca` 导出） |
+| ~~公网域名还不能自动申请证书（ACME）~~ | 已补上：公网域名在配置 ACME 后自动向证书机构申请，见 [m1-acme-recover.md](m1-acme-recover.md)；内网域名仍由平台根证书签发（`fuheng ca` 导出） |
 | 域名解析要手工配置（或用 `--resolve`、hosts 文件） | `net.dns` 对接域名服务商在 M2 |
 | 审批页只监听本机，没有登录；即时消息审批未做 | 控制台的登录与即时消息通道随统一身份在 M2 起实现 |
 | MCP 只有标准输入输出方式，没有 HTTP 方式 | 原生 Harness 与远程接入时补 HTTP 方式 |

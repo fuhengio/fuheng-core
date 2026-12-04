@@ -20,7 +20,7 @@ use kube::{
 use crate::{
     common::{Ctx, Error, is_not_found, write_status},
     deps::{self, Resolved, env_secret_name},
-    status, workload,
+    recover, status, workload,
 };
 
 pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
@@ -53,7 +53,7 @@ pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
             return Ok(Action::await_change());
         }
     };
-    let desired = match workload::build(&app, &inj) {
+    let mut desired = match workload::build(&app, &inj) {
         Ok(d) => d,
         Err(workload::Unsupported(msg)) => {
             write_status(&ctx.client, app.as_ref(), app.status.as_ref(), &hold(Phase::Unsupported, msg)).await?;
@@ -78,7 +78,26 @@ pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
     }
 
     let deploys: Api<Deployment> = Api::namespaced(ctx.client.clone(), &ns);
+    // 规则层自愈 recover.replenish_replica：副本数被绕过计划改少时，在频率上限内补回；超限就保持现状、转人工
+    let now = k8s_openapi::jiff::Timestamp::now().as_second();
+    let range = recover::range_of(&app);
+    let mut note: Option<String> = None;
+    let mut replenish = None;
+    let current = deploys.get_opt(&name).await?.and_then(|d| d.spec.replicas);
+    if let Some(cur) = current {
+        match recover::replenish_admit(&ctx.client, &app, cur, desired.replicas, now).await {
+            Ok(true) => replenish = Some((recover::snapshot(&ctx.client, &app).await?, cur)),
+            Ok(false) => {}
+            Err(why) => {
+                note = why;
+                desired.deployment.spec.replicas = Some(cur);
+            }
+        }
+    }
     let applied = deploys.patch(&name, &apply, &Patch::Apply(&desired.deployment)).await?;
+    if let Some((before, cur)) = replenish {
+        note = recover::replenish_done(&ctx.client, &app, &before, cur, desired.replicas, range, now).await?;
+    }
 
     let svcs: Api<Service> = Api::namespaced(ctx.client.clone(), &ns);
     let mut aliased = false;
@@ -106,10 +125,14 @@ pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
     let sel = workload::selector(&app).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
     let pod_list = pods.list(&ListParams::default().labels(&sel)).await?;
     let obs = status::observe(desired.replicas, &applied, &pod_list.items);
+    // 规则层自愈 recover.restart：就绪过、之后一直未就绪的副本
+    if note.is_none() {
+        note = recover::restart(&ctx.client, &app, &applied, &pod_list.items, range, now).await?;
+    }
 
     let st = AppStatus {
         phase: obs.phase,
-        message: obs.message,
+        message: note.or(obs.message),
         ready_replicas: obs.ready,
         desired_replicas: desired.replicas,
         endpoints: desired.endpoints,

@@ -10,6 +10,7 @@ M1 开发中。已完成四个迭代：
 - 迭代 2：PostgreSQL 参考能力包按契约接入，App 声明依赖后自动连上，凭证走 Credential。见 [docs/m1-iteration2.md](docs/m1-iteration2.md)。
 - 迭代 3：任何变更先出计划，批准后才执行，失败自动回滚；AI 助手绕不过计划，也不能替人批准。见 [docs/m1-iteration3.md](docs/m1-iteration3.md)。
 - 迭代 4：AI 助手经 MCP 接入，在对话里完成提交计划到查看结果的全过程；入口网关自动配域名和证书。见 [docs/m1-iteration4.md](docs/m1-iteration4.md)。
+- 补充：公网域名自动申请证书（ACME），规则层自愈（重启卡住的副本、补回被改少的副本数，有频率上限，超限转人工）。见 [docs/m1-acme-recover.md](docs/m1-acme-recover.md)。
 
 M0 技术摸底的结论见 [spikes/README.md](spikes/README.md)。
 
@@ -56,7 +57,8 @@ dist/fuheng get apps
 | `fuheng agent create <名称> -t <租户>` | 给 AI 助手签发 Agent 身份，写出它专用的 kubeconfig |
 | `fuheng mcp --kubeconfig <文件>` | 以 Agent 身份运行 MCP 服务，供 Claude Code、DeepSeek 的 Harness 等接入 |
 | `fuheng console` | 打开本机审批页：终端里打印一次性登录链接，用浏览器打开后才能查看和批准 |
-| `fuheng ca` | 导出平台根证书，开发环境的域名证书由它签发 |
+| `fuheng ca` | 导出平台根证书，内网和开发环境的域名证书由它签发 |
+| `fuheng install --acme-directory letsencrypt --acme-email <邮箱>` | 公网域名的证书自动向 Let's Encrypt 申请（域名解析到本机、80 端口可从公网访问） |
 
 命令行不直接写对象：每次提交都由内核生成计划（变更、风险、审批方式、回滚方式），开发环境按策略自动放行，生产环境需人确认，批准绑定计划的哈希。对象按契约的规则放进命名空间 `f-<租户>-<项目>-<环境>`；生成计划时做严格字段校验，写错的字段名直接拒绝。
 

@@ -127,6 +127,16 @@ enum Cmd {
         /// 平台分配子域名用的基础域名，如 apps.example.com
         #[arg(long, default_value = "fuheng.local")]
         base_domain: String,
+        /// 公网域名的自动证书：ACME 证书机构的目录地址，可写 letsencrypt、letsencrypt-staging 或完整地址；
+        /// 写 off 关闭。不写时保持上次安装的设置。内部域名（如 .local）始终用平台证书
+        #[arg(long)]
+        acme_directory: Option<String>,
+        /// 向证书机构登记的联系邮箱（可选）
+        #[arg(long)]
+        acme_email: Option<String>,
+        /// 证书机构自己的根证书文件（PEM），只在使用不受公共信任的测试证书机构时需要
+        #[arg(long)]
+        acme_ca_file: Option<std::path::PathBuf>,
         /// 不安装参考能力包
         #[arg(long)]
         no_packages: bool,
@@ -500,9 +510,30 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             credential::set(&client, &name, &tenant).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Install { image, pg_image, kv_image, kv_provider, gateway_image, base_domain, no_packages, crds_only } => {
+        Cmd::Install {
+            image,
+            pg_image,
+            kv_image,
+            kv_provider,
+            gateway_image,
+            base_domain,
+            acme_directory,
+            acme_email,
+            acme_ca_file,
+            no_packages,
+            crds_only,
+        } => {
             let client = client().await?;
-            let images = install::Images { kernel: image, pg: pg_image, kv: kv_image, gateway: gateway_image, base_domain, kv_provider };
+            let acme = install::AcmeArgs {
+                directory: acme_directory,
+                email: acme_email,
+                ca_cert: match acme_ca_file {
+                    Some(p) => Some(std::fs::read_to_string(&p).with_context(|| format!("读取 {}", p.display()))?),
+                    None => None,
+                },
+            };
+            let images =
+                install::Images { kernel: image, pg: pg_image, kv: kv_image, gateway: gateway_image, base_domain, kv_provider, acme };
             install::install(&client, &images, crds_only, no_packages).await?;
             Ok(ExitCode::SUCCESS)
         }

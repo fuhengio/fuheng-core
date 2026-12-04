@@ -5,6 +5,11 @@
 # 符衡单机一条命令安装（微型档 2 核 4GB 起，Ubuntu 22.04 / 24.04 / 26.04）。
 #
 #   sudo bash install.sh --bundle fuheng-<版本>-linux-amd64.tar.gz [--base-domain apps.example.com]
+#                        [--acme letsencrypt --acme-email ops@example.com]
+#
+# --acme 给了之后，公网域名（基础域名下的子域名和自有域名）的证书自动向 Let's Encrypt 申请
+# （HTTP-01 验证，域名要先解析到本机、80 端口能从公网访问）；内网域名仍由平台根证书签发。
+# 可写 letsencrypt、letsencrypt-staging（测试用，证书不受浏览器信任）、ACME 目录地址，或 off 关闭。
 #
 # 做的事：检查系统 → 装 k3s（不装自带的 Traefik，80、443 留给符衡的入口网关）→ 导入符衡镜像 →
 # 装命令行 → 部署内核、参考能力包、入口网关 → 预拉数据库与缓存镜像 → 打印用时和下一步。
@@ -20,6 +25,7 @@ set -euo pipefail
 K3S_VERSION="${K3S_VERSION:-v1.37.2+k3s1}"
 BUNDLE=""
 BASE_DOMAIN="fuheng.local"
+ACME_ARGS=()
 START=$(date +%s)
 
 say()  { echo "[$(( $(date +%s) - START ))s] $*"; }
@@ -29,7 +35,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --bundle) BUNDLE="$2"; shift 2 ;;
     --base-domain) BASE_DOMAIN="$2"; shift 2 ;;
-    -h|--help) sed -n '3,18p' "$0"; exit 0 ;;
+    --acme) ACME_ARGS+=(--acme-directory "$2"); shift 2 ;;
+    --acme-email) ACME_ARGS+=(--acme-email "$2"); shift 2 ;;
+    -h|--help) sed -n '3,22p' "$0"; exit 0 ;;
     *) die "不认识的参数 $1（用 --help 查看用法）" ;;
   esac
 done
@@ -131,7 +139,7 @@ ln -sf /usr/local/bin/fuheng /usr/local/bin/fh
 say "命令行：/usr/local/bin/fuheng（简写 fh）"
 
 # ---------- 4. 部署符衡 ----------
-fuheng install --base-domain "$BASE_DOMAIN" >"$WORK/install.log" 2>&1 || { cat "$WORK/install.log"; die "部署失败"; }
+fuheng install --base-domain "$BASE_DOMAIN" "${ACME_ARGS[@]}" >"$WORK/install.log" 2>&1 || { cat "$WORK/install.log"; die "部署失败"; }
 say "内核、参考能力包、入口网关已部署（基础域名 $BASE_DOMAIN）"
 
 # ---------- 5. 预拉数据库与缓存镜像，第一次建库时不用等下载 ----------
@@ -150,4 +158,9 @@ echo "  1. 给 AI 助手签发身份：  fuheng agent create harness -t <租户>
 echo "  2. 接入 Claude Code：    claude mcp add fuheng -- fuheng mcp --kubeconfig harness.kubeconfig"
 echo "  3. 打开审批页：          fuheng console   （用浏览器打开终端里显示的一次性登录链接）"
 echo "     注意：AI 助手要以单独的系统用户运行，读不到管理员的 kubeconfig 和运行审批页的终端"
-echo "  4. 浏览器信任平台根证书：fuheng ca > fuheng-ca.pem，导入后可直接访问 https://<应用>.<租户>.$BASE_DOMAIN"
+if [ ${#ACME_ARGS[@]} -gt 0 ]; then
+  echo "  4. 公网域名的证书自动向证书机构申请，域名解析到本机即可用 https://<应用>.<租户>.$BASE_DOMAIN 访问"
+  echo "     内网域名的证书仍由平台根证书签发：fuheng ca > fuheng-ca.pem"
+else
+  echo "  4. 浏览器信任平台根证书：fuheng ca > fuheng-ca.pem，导入后可直接访问 https://<应用>.<租户>.$BASE_DOMAIN"
+fi

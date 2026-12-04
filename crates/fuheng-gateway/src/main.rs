@@ -5,6 +5,7 @@
 //!
 //! 监听 HTTP 与 HTTPS，按 Route 的 status（内核解析好的域名、后端、证书）转发到集群内的服务；
 //! HTTPS 按域名（SNI）选证书；启用 TLS 的入口把 HTTP 请求重定向到 HTTPS；按入口限流。
+//! HTTP 上应答公共证书机构的 HTTP-01 验证（令牌由内核写在 ConfigMap fuheng-acme-challenges 里）。
 
 mod fair;
 mod table;
@@ -32,7 +33,7 @@ use hyper_util::{
     client::legacy::{Client as HttpClient, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo},
 };
-use k8s_openapi::api::core::v1::Secret;
+use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use kube::{
     Api, Client,
     runtime::{reflector, watcher},
@@ -62,8 +63,14 @@ impl ResolvesServerCert for Certs {
     }
 }
 
+/// 内核写入验证令牌的 ConfigMap
+const CHALLENGES: (&str, &str) = ("fuheng-system", "fuheng-acme-challenges");
+const CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
+
 struct State {
     table: RwLock<Arc<Table>>,
+    /// HTTP-01 验证：令牌 → 应答内容
+    challenges: RwLock<HashMap<String, String>>,
     certs: Arc<Certs>,
     client: HttpClient<HttpConnector, Body>,
     fair: fair::Fairness,
@@ -87,6 +94,20 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>, https: bool, peer
     let path_q = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
     if req.uri().path() == "/.fuheng/healthz" {
         return Ok(text(StatusCode::OK, "ok"));
+    }
+    // 证书机构的验证请求走 HTTP，不能被重定向到 HTTPS；任何域名都要应答（入口可能刚建好还没进转发表）
+    if !https && let Some(token) = req.uri().path().strip_prefix(CHALLENGE_PREFIX) {
+        let answer = state.challenges.read().expect("验证令牌").get(token).cloned();
+        return Ok(match answer {
+            Some(a) => {
+                info!(token, "应答证书机构的验证");
+                let mut r = text(StatusCode::OK, &a);
+                r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+                r
+            }
+            None => text(StatusCode::NOT_FOUND, "没有这个验证令牌
+"),
+        });
     }
     let host = req
         .headers()
@@ -275,6 +296,26 @@ async fn sync(client: Client, state: Arc<State>) {
     }
 }
 
+/// 跟踪内核写入的验证令牌
+async fn sync_challenges(client: Client, state: Arc<State>) {
+    let api: Api<ConfigMap> = Api::namespaced(client, CHALLENGES.0);
+    let cfg = watcher::Config::default().fields(&format!("metadata.name={}", CHALLENGES.1));
+    let mut stream = std::pin::pin!(watcher(api, cfg));
+    while let Some(ev) = stream.next().await {
+        let data = match ev {
+            Ok(watcher::Event::Apply(cm) | watcher::Event::InitApply(cm)) => cm.data.unwrap_or_default(),
+            Ok(watcher::Event::Delete(_)) => Default::default(),
+            Ok(_) => continue,
+            Err(e) => {
+                warn!(error = %e, "监听验证令牌出错，稍后重试");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        *state.challenges.write().expect("验证令牌") = data.into_iter().collect();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -286,6 +327,7 @@ async fn main() -> Result<()> {
     let certs = Arc::new(Certs::default());
     let state = Arc::new(State {
         table: RwLock::new(Arc::new(Table::default())),
+        challenges: RwLock::new(HashMap::new()),
         certs: certs.clone(),
         client: {
             // 连接后端最多等 1 秒：连到已经不在的 Pod 时尽快失败，由上面的重试换一条连接
@@ -321,6 +363,7 @@ async fn main() -> Result<()> {
     let https = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], https_port))).await?;
     info!(http_port, https_port, version = env!("CARGO_PKG_VERSION"), "符衡入口网关已启动");
     // 三个循环各自成任务：转发表重建（读证书、解析）期间不耽误接入新连接
+    tokio::spawn(sync_challenges(client.clone(), state.clone()));
     let mut sync_task = tokio::spawn(sync(client, state.clone()));
     let mut http_task = tokio::spawn(serve(http, state.clone(), None));
     let mut https_task = tokio::spawn(serve(https, state, Some(acceptor)));

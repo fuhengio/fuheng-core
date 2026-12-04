@@ -71,7 +71,40 @@ out=$($FH apply -f $EX/bad-image.yaml --approve --wait --timeout 120 2>&1); rc=$
 check "镜像名不合法：计划失败并说明原因" "[ $rc -ne 0 ] && grep -q '镜像名称无效' <<<\"\$out\""
 check "自动回滚：新建的 App 被撤回" "grep -q '已回滚到执行前的状态' <<<\"\$out\" && ! kubectl -n $NS get app broken >/dev/null 2>&1"
 
-step "8. 删除 App：工作负载级联清理"
+step "8. 规则层自愈：补回副本数、重启卡住的副本，超过上限转人工"
+jp() { kubectl -n $NS get "$1" "$2" -o jsonpath="$3" 2>/dev/null; }
+kubectl -n $NS scale deploy web --replicas=1 >/dev/null
+for i in $(seq 1 30); do [ "$(jp deploy web '{.spec.replicas}')" = 2 ] && break; sleep 1; done
+check "副本数被绕过计划改成 1：内核补回描述的 2" "[ \"\$(jp deploy web '{.spec.replicas}')\" = 2 ]"
+check "补回记在自愈记录里，并有事件 RecoverReplenish"   "jp app web '{.metadata.annotations.fuheng\.dev/recover-log}' | grep -q recover.replenish_replica && kubectl -n $NS get events --field-selector reason=RecoverReplenish -o name | grep -q ."
+# 模拟一小时内已补过 6 次（上限 6）：再改少时不补，保持现状并转人工
+NOW=$(date +%s)
+LOG=$(python3 -c "import json; print(json.dumps([{'at': $NOW - 60 * i, 'class': 'recover.replenish_replica', 'target': 'web', 'reason': 'e2e'} for i in range(6)]))")
+kubectl -n $NS annotate app web --overwrite "fuheng.dev/recover-log=$LOG" >/dev/null
+kubectl -n $NS scale deploy web --replicas=1 >/dev/null
+for i in $(seq 1 30); do jp app web '{.status.message}' | grep -q 人工 && break; sleep 1; done
+check "达到频率上限：不再补回（副本数仍为 1）" "[ \"\$(jp deploy web '{.spec.replicas}')\" = 1 ]"
+check "状态说明转人工，并有告警事件 RecoverRefused（$(jp app web '{.status.message}')）"   "jp app web '{.status.message}' | grep -q '上限 6' && kubectl -n $NS get events --field-selector reason=RecoverRefused,type=Warning -o name | grep -q ."
+kubectl -n $NS annotate app web fuheng.dev/recover-log- >/dev/null
+for i in $(seq 1 30); do [ "$(jp deploy web '{.spec.replicas}')" = 2 ] && break; sleep 1; done
+check "人工处理后（清掉记录）恢复补回" "[ \"\$(jp deploy web '{.spec.replicas}')\" = 2 ]"
+
+kubectl -n fuheng-system patch cm fuheng-config --type merge -p '{"data":{"recoverNotReadySeconds":"20"}}' >/dev/null
+$FH apply -f $EX/stuck.yaml --approve --wait --timeout 120 >/dev/null 2>&1
+P=$(kubectl -n $NS get pod -l fuheng.dev/app=stuck -o jsonpath='{.items[0].metadata.name}')
+kubectl -n $NS exec "$P" -- sh -c 'touch /dev/shm/broken; rm -f /dev/shm/www/index.html'
+t0=$(date +%s)
+for i in $(seq 1 150); do
+  ! kubectl -n $NS get pod "$P" >/dev/null 2>&1 && [ "$(jp app stuck '{.status.phase}')" = Running ] && break
+  sleep 2
+done
+check "就绪过、之后一直未就绪（容器重启也修不好）的副本被换掉，应用恢复（用时 $(( $(date +%s) - t0 )) 秒）"   "[ \"\$(jp app stuck '{.status.phase}')\" = Running ] && ! kubectl -n $NS get pod $P >/dev/null 2>&1"
+check "重启记在自愈记录里，并有事件 RecoverRestart"   "jp app stuck '{.metadata.annotations.fuheng\.dev/recover-log}' | grep -q \"$P\" && kubectl -n $NS get events --field-selector reason=RecoverRestart -o name | grep -q ."
+check "事后核对通过，没有冻结" "[ -z \"\$(jp app stuck '{.metadata.annotations.fuheng\.dev/frozen}')\" ]"
+kubectl -n fuheng-system patch cm fuheng-config --type json -p '[{"op":"remove","path":"/data/recoverNotReadySeconds"}]' >/dev/null
+$FH delete app stuck -t acme -p shop -e dev --approve --wait --timeout 120 >/dev/null 2>&1
+
+step "9. 删除 App：工作负载级联清理"
 $FH delete app web -t acme -p shop -e dev --approve --wait --timeout 120
 for i in $(seq 1 60); do kubectl -n $NS get deploy web >/dev/null 2>&1 || break; sleep 1; done
 check "Deployment 与 Service 随 App 删除" "! kubectl -n $NS get deploy web >/dev/null 2>&1 && ! kubectl -n $NS get svc web >/dev/null 2>&1"
@@ -79,7 +112,7 @@ check "内核没有因删除报错（无 NotFound 告警）" "! kubectl -n fuhen
 kubectl -n fuheng-system logs deploy/fuheng-kernel | grep -E 'WARN|ERROR' | sed 's/^/    内核告警：/' | head -10
 check "另一个租户的应用不受影响" "[ \"\$(kubectl -n f-globex-shop-dev get app web -o jsonpath='{.status.phase}')\" = Running ]"
 
-step "9. 内核资源占用"
+step "10. 内核资源占用"
 KPID=$(pgrep -f '^/fuheng-kernel' | head -1)
 if [ -n "$KPID" ]; then
   pss=$(awk '/^Pss:/ {print $2}' /proc/$KPID/smaps_rollup)
