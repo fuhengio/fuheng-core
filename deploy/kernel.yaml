@@ -53,10 +53,10 @@ rules:
     verbs: [get]
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [rolebindings]
-    verbs: [get, create, patch, update]
+    verbs: [get, create, patch, update, delete]
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [clusterroles]
-    resourceNames: [fuheng-agent]
+    resourceNames: [fuheng-agent, fuheng-agent-logs]
     verbs: [bind]
   - apiGroups: [apps]
     resources: [deployments]
@@ -69,7 +69,8 @@ rules:
     verbs: [get, list, watch]
 ---
 # Agent（接入的 AI 助手）的角色：只在本租户的命名空间里由 RoleBinding 授予。
-# 能查看对象与计划、提交计划、读 Pod 状态、日志和事件；不能直接写对象（准入策略另有限制），不能读 Secret
+# 能查看对象与计划、提交计划、读 Pod 状态和事件；不能直接写对象（准入策略另有限制），不能读 Secret。
+# 日志另由 fuheng-agent-logs 按数据分级授予
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -82,8 +83,20 @@ rules:
     resources: [plans]
     verbs: [get, list, watch, create]
   - apiGroups: [""]
-    resources: [pods, pods/log, events]
+    resources: [pods, events]
     verbs: [get, list]
+---
+# 读日志单独一个角色。日志是业务数据，按路由矩阵 external_harness 一列决定能否给外部 AI：
+# 内核只在环境里的数据都是 public、internal 时才授予（tenancy.rs），有 confidential、personal
+# 或无法解析分级的数据时不授予。限制在服务端，Agent 用自己的凭据也绕不过
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fuheng-agent-logs
+rules:
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

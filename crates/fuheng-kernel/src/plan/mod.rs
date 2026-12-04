@@ -403,7 +403,7 @@ async fn on_behalf_of(client: &Client, user: &str) -> Result<Option<String>, Err
     Ok(sa.and_then(|s| s.annotations().get(ON_BEHALF_OF_ANNOTATION).cloned()))
 }
 
-/// 让租户的 Agent（租户命名空间里的服务账号）在该命名空间里能查看对象、读日志
+/// 让租户的 Agent（租户命名空间里的服务账号）在该命名空间里能查看对象、提交计划（读日志另按数据分级授予，见 tenancy.rs）
 pub async fn grant_agents(client: &Client, ns: &str, tenant: &str) -> Result<(), Error> {
     let rb = RoleBinding {
         metadata: ObjectMeta {

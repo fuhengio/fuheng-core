@@ -117,6 +117,10 @@ async fn main() -> anyhow::Result<()> {
         .filter_map(|r| async move { r.ok().map(|_| ()) });
     let tenancy = Controller::new(Api::<Namespace>::all(client.clone()), watcher::Config::default().labels(labels::TENANT))
         .reconcile_all_on(policy_changes)
+        // 数据增删或改分级时，及时核对所在环境的读日志权限
+        .watches(Api::<Data>::all(client.clone()), watcher::Config::default(), |d: Data| {
+            d.namespace().map(|ns| kube::runtime::reflector::ObjectRef::<Namespace>::new(&ns))
+        })
         .shutdown_on_signal()
         .run(tenancy::reconcile, on_error, ctx.clone())
         .for_each(drain);

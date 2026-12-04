@@ -73,6 +73,11 @@ pub struct Actor {
 pub const ON_BEHALF_OF_ANNOTATION: &str = "fuheng.dev/on-behalf-of";
 /// 租户的 Agent 在各命名空间获得只读和提交计划权限的角色
 pub const AGENT_ROLE: &str = "fuheng-agent";
+/// 读日志的角色：只在数据分级允许返回给外部 AI 的环境里授予
+pub const AGENT_LOGS_ROLE: &str = "fuheng-agent-logs";
+/// 可以把内容返回给外部 AI 助手的数据分级（契约 routing-matrix.yaml 的 non_sensitive；
+/// 其余分级和无法解析的分级都按 personal 处理，不返回）
+pub const EXTERNAL_HARNESS_CLASSES: &[&str] = &["public", "internal"];
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]

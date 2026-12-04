@@ -9,13 +9,21 @@
 //! - 默认资源：LimitRange 给没写资源的容器补上请求、内存上限和 CPU 上限（1 核），与计划时的配额估算同一口径。
 //! - 配额：quota 类型 Policy 的上限落成每个命名空间的 ResourceQuota，作为计划之外的兜底。
 //!   租户合计由计划阶段核对（见 quota.rs）。
+//! - 日志：项目环境里的数据都允许返回给外部 AI 时，才授予租户的 Agent 读日志的权限（契约 KN-03 与路由矩阵）。
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use fuheng_api::{KERNEL_MANAGER, labels, naming::tenant_namespace};
+use fuheng_api::{
+    KERNEL_MANAGER,
+    data::Data,
+    labels,
+    naming::tenant_namespace,
+    plan::{AGENT_LOGS_ROLE, EXTERNAL_HARNESS_CLASSES},
+};
 use k8s_openapi::{
     api::{
         core::v1::{LimitRange, LimitRangeItem, LimitRangeSpec, Namespace, ResourceQuota, ResourceQuotaSpec},
+        rbac::v1::{RoleBinding, RoleRef, Subject},
         networking::v1::{NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort, NetworkPolicySpec},
     },
     apimachinery::pkg::{
@@ -284,13 +292,59 @@ pub async fn reconcile(ns: Arc<Namespace>, ctx: Arc<Ctx>) -> Result<Action, Erro
             }
         }
     }
+    if project.is_some() {
+        logs_access(client, &name, &tenant).await?;
+    }
     // 规则变化由 Policy 的监听触发；定期再核对一次，防止被手工改动
     Ok(Action::requeue(Duration::from_secs(600)))
+}
+
+/// 这些分级的数据所在环境，日志能不能返回给外部 AI：全部属于允许的分级才行
+pub fn logs_open<'a>(classes: impl IntoIterator<Item = &'a str>) -> bool {
+    classes.into_iter().all(|c| EXTERNAL_HARNESS_CLASSES.contains(&c))
+}
+
+/// 按环境里的数据分级授予或收回 Agent 读日志的权限
+async fn logs_access(client: &Client, ns: &str, tenant: &str) -> Result<(), Error> {
+    let data = Api::<Data>::namespaced(client.clone(), ns).list(&ListParams::default()).await?.items;
+    let rbs: Api<RoleBinding> = Api::namespaced(client.clone(), ns);
+    if logs_open(data.iter().map(|d| d.spec.data_class.as_str())) {
+        let rb = RoleBinding {
+            metadata: ObjectMeta {
+                name: Some(AGENT_LOGS_ROLE.into()),
+                namespace: Some(ns.into()),
+                labels: Some(BTreeMap::from([(labels::MANAGED_BY.into(), KERNEL_MANAGER.into())])),
+                ..Default::default()
+            },
+            role_ref: RoleRef { api_group: Some("rbac.authorization.k8s.io".into()), kind: "ClusterRole".into(), name: AGENT_LOGS_ROLE.into() },
+            subjects: Some(vec![Subject {
+                kind: "Group".into(),
+                name: format!("system:serviceaccounts:{}", tenant_namespace(tenant)),
+                api_group: Some("rbac.authorization.k8s.io".into()),
+                ..Default::default()
+            }]),
+        };
+        rbs.patch(AGENT_LOGS_ROLE, &PatchParams::apply(KERNEL_MANAGER).force(), &Patch::Apply(&rb)).await?;
+    } else if rbs.get_opt(AGENT_LOGS_ROLE).await?.is_some() {
+        rbs.delete(AGENT_LOGS_ROLE, &DeleteParams::default()).await?;
+        info!(namespace = %ns, "环境里有不能返回给外部 AI 的数据，收回 Agent 读日志的权限");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_open_only_for_non_sensitive() {
+        assert!(logs_open([]));
+        assert!(logs_open(["public", "internal"]));
+        assert!(!logs_open(["internal", "confidential"]));
+        assert!(!logs_open(["personal"]));
+        // 无法解析的分级按 personal 处理
+        assert!(!logs_open(["secret-ish"]));
+    }
     use serde_json::json;
 
     fn spec(rules: Value) -> Value {
