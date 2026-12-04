@@ -87,13 +87,23 @@ echo "    $out" | head -1
 # 两道防线：Agent 角色没有修改计划的权限（RBAC）；即使有，准入策略也不让服务账号批准
 check "AI 拿 Agent 身份绕开 MCP 直接批准：被拒绝" "grep -qE 'forbidden|Agent 与服务账号不能批准' <<<\"\$out\""
 $FH console --port 7791 >/tmp/console.log 2>&1 & console_pid=$!
-for i in $(seq 1 20); do curl -s http://127.0.0.1:7791/ >/dev/null && break; sleep 0.3; done
-page=$(curl -s "http://127.0.0.1:7791/plan/f-demo/$PID")
-check "审批页列出计划、展示变更与哈希" "curl -s http://127.0.0.1:7791/ | grep -q $PID && grep -q \"$H2\" <<<\"\$page\""
-CSRF=$(grep -oE 'name="csrf" value="[0-9a-f]+"' <<<"$page" | grep -oE '[0-9a-f]{32}')
-code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:7791/plan/f-demo/$PID/decide" --data "csrf=bad&hash=$H2&decision=approve")
+for i in $(seq 1 20); do grep -q '/login/' /tmp/console.log 2>/dev/null && break; sleep 0.3; done
+LOGIN=$(grep -oE 'http://127.0.0.1:7791/login/[0-9a-f]+' /tmp/console.log)
+U=http://127.0.0.1:7791; JAR=$(mktemp); ORIGIN="Origin: $U"
+# 同机的其他进程没有登录链接：看不到页面，拿不到表单令牌
+check "没有登录的请求被拒绝（同机进程拿不到页面和表单令牌）" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' $U/plan/f-demo/$PID)\" = 401 ]"
+check "伪造 Host 头（DNS 重绑定）被拒绝" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example:7791' $U/)\" = 403 ]"
+curl -s -o /dev/null -c "$JAR" "$LOGIN"
+check "登录链接只能用一次" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' $LOGIN)\" = 403 ]"
+page=$(curl -s -b "$JAR" "$U/plan/f-demo/$PID")
+check "审批页列出计划、展示变更与哈希" "curl -s -b $JAR $U/ | grep -q $PID && grep -q \"$H2\" <<<\"\$page\""
+CSRF=$(grep -oE 'name="csrf" value="[0-9a-f]+"' <<<"$page" | grep -oE '[0-9a-f]{64}')
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -H "$ORIGIN" -X POST "$U/plan/f-demo/$PID/decide" --data "csrf=bad&hash=$H2&decision=approve")
 check "跨站提交（表单令牌不对）被拒绝" "[ $code = 403 ]"
-curl -s -o /dev/null -X POST "http://127.0.0.1:7791/plan/f-demo/$PID/decide" --data "csrf=$CSRF&hash=$H2&decision=approve&comment=%E5%90%8C%E6%84%8F"
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -X POST "$U/plan/f-demo/$PID/decide" --data "csrf=$CSRF&hash=$H2&decision=approve")
+check "不是本页发出的提交（没有 Origin）被拒绝" "[ $code = 403 ]"
+curl -s -o /dev/null -b "$JAR" -H "$ORIGIN" -X POST "$U/plan/f-demo/$PID/decide" --data "csrf=$CSRF&hash=$H2&decision=approve&comment=%E5%90%8C%E6%84%8F"
+rm -f "$JAR"
 out=$(mcp status "{\"plan_id\":\"$PID\"}")
 for i in $(seq 1 120); do grep -q '计划已执行完成' <<<"$out" && break; sleep 1; out=$(mcp status "{\"plan_id\":\"$PID\"}"); done
 check "人在审批页批准后执行完成，批准人为人" "grep -q '计划已执行完成' <<<\"\$out\" && grep -q '已由 system:admin（human）批准' <<<\"\$out\""

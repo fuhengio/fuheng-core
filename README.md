@@ -55,10 +55,16 @@ dist/fuheng get apps
 | `fuheng credential set <名称> -t <租户>` | 从标准输入逐行录入凭证值（键=值） |
 | `fuheng agent create <名称> -t <租户>` | 给 AI 助手签发 Agent 身份，写出它专用的 kubeconfig |
 | `fuheng mcp --kubeconfig <文件>` | 以 Agent 身份运行 MCP 服务，供 Claude Code、DeepSeek 的 Harness 等接入 |
-| `fuheng console` | 打开本机审批页 |
+| `fuheng console` | 打开本机审批页：终端里打印一次性登录链接，用浏览器打开后才能查看和批准 |
 | `fuheng ca` | 导出平台根证书，开发环境的域名证书由它签发 |
 
 命令行不直接写对象：每次提交都由内核生成计划（变更、风险、审批方式、回滚方式），开发环境按策略自动放行，生产环境需人确认，批准绑定计划的哈希。对象按契约的规则放进命名空间 `f-<租户>-<项目>-<环境>`；生成计划时做严格字段校验，写错的字段名直接拒绝。
+
+**AI 助手的运行要求。** 审批边界的前提是 AI 助手拿不到人的身份：
+- AI 助手（Claude Code、DeepSeek 的 Harness 等）必须以**单独的系统用户**运行，只能读到 `fuheng agent create` 写出的那份凭据；
+- 它读不到管理员的 kubeconfig（如 `/etc/rancher/k3s/k3s.yaml`、`~/.kube/config`），也看不到运行审批页的终端。
+
+否则它可以用人的身份直接批准计划，平台无法区分。
 
 ## 开发
 

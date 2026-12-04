@@ -3,14 +3,27 @@
 
 //! fuheng console：最简审批页。只监听本机，以当前 kubeconfig 的身份（必须是人）批准或驳回计划。
 //! 页面展示由平台生成的计划内容和哈希，批准时提交页面上看到的哈希，批的就是这一份（架构文档 10.4）。
+//!
+//! 同一台机器上的其他进程（包括 AI 助手）也能连 127.0.0.1，所以页面不能谁连上都给看、给批：
+//! - 启动时生成一次性的登录链接，只打印在终端里；打开后换成会话 Cookie（HttpOnly、SameSite=Strict），
+//!   链接随即作废。没有会话的请求一律拒绝，拿不到页面里的表单令牌；
+//! - 只认 Host 为 127.0.0.1 或 localhost 加本端口的请求（防 DNS 重绑定），提交时核对 Origin。
+//!
+//! 这防不住能读取人的 kubeconfig 的进程：它可以自己启动审批页，或直接写批准。
+//! 所以 AI 助手必须以单独的系统用户运行，读不到管理员的 kubeconfig（见 fuheng agent create 的提示）。
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Result, bail};
 use axum::{
     Form, Router,
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -23,11 +36,86 @@ use serde::Deserialize;
 
 use crate::plans;
 
+const COOKIE: &str = "fuheng_console";
+
 struct App {
     client: Client,
     user: String,
+    port: u16,
     /// 防跨站提交：每次启动随机生成，只出现在本页的表单里
     csrf: String,
+    /// 一次性登录令牌：只打印在终端里，用过即作废
+    login: Mutex<Option<String>>,
+    /// 已登录的会话
+    sessions: Mutex<HashSet<String>>,
+}
+
+fn random_hex() -> String {
+    format!("{:032x}{:032x}", rand::random::<u128>(), rand::random::<u128>())
+}
+
+/// 请求的 Host 是不是本机地址加本端口
+fn host_ok(headers: &HeaderMap, port: u16) -> bool {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+/// 提交时的 Origin（浏览器会带上）必须是本页；没有 Origin 的不是浏览器表单提交，也拒绝
+fn origin_ok(headers: &HeaderMap, port: u16) -> bool {
+    let origin = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
+}
+
+fn session_of(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == COOKIE)
+        .map(|(_, v)| v.to_string())
+}
+
+/// 每个请求先核对 Host；除登录链接外都要有会话，提交还要核对 Origin
+async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    if !host_ok(headers, app.port) {
+        return (StatusCode::FORBIDDEN, "只接受本机地址的访问").into_response();
+    }
+    if req.uri().path().starts_with("/login/") {
+        return next.run(req).await;
+    }
+    let signed_in = session_of(headers).is_some_and(|s| app.sessions.lock().unwrap().contains(&s));
+    if !signed_in {
+        return (StatusCode::UNAUTHORIZED, page("需要登录", "<p>请用启动审批页时终端里显示的登录链接打开。链接只能用一次；已经用过的话，请重新运行 fuheng console。</p>"))
+            .into_response();
+    }
+    if req.method() == axum::http::Method::POST && !origin_ok(headers, app.port) {
+        return (StatusCode::FORBIDDEN, "提交来源不对：只接受本页发出的表单").into_response();
+    }
+    next.run(req).await
+}
+
+/// 打开一次性登录链接：令牌对上就作废它，发会话 Cookie
+async fn login(State(app): State<Arc<App>>, Path(token): Path<String>) -> Response {
+    let ok = {
+        let mut l = app.login.lock().unwrap();
+        if l.as_deref() == Some(token.as_str()) {
+            *l = None;
+            true
+        } else {
+            false
+        }
+    };
+    if !ok {
+        return (StatusCode::FORBIDDEN, page("链接已失效", "<p>登录链接不对或已经用过。如果不是你本人打开的，说明有别的进程抢先用了它：请关掉审批页，检查本机上运行的程序后重新运行 fuheng console。</p>"))
+            .into_response();
+    }
+    let sid = random_hex();
+    app.sessions.lock().unwrap().insert(sid.clone());
+    let cookie = format!("{COOKIE}={sid}; Path=/; HttpOnly; SameSite=Strict");
+    ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response()
 }
 
 fn esc(s: &str) -> String {
@@ -148,25 +236,62 @@ pub async fn serve(client: Client, port: u16) -> Result<()> {
     if user.starts_with("system:serviceaccount:") {
         bail!("审批页只能由人使用，当前身份是服务账号 {user}");
     }
-    let csrf = {
-        use std::hash::{BuildHasher, Hasher};
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default());
-        format!("{:016x}{:016x}", h.finish(), std::collections::hash_map::RandomState::new().build_hasher().finish())
-    };
-    let app = Arc::new(App { client, user: user.clone(), csrf });
+    let token = random_hex();
+    let app = Arc::new(App {
+        client,
+        user: user.clone(),
+        port,
+        csrf: random_hex(),
+        login: Mutex::new(Some(token.clone())),
+        sessions: Mutex::new(HashSet::new()),
+    });
     let router = Router::new()
         .route("/", get(index))
+        .route("/login/{token}", get(login))
         .route("/plan/{ns}/{id}", get(show))
         .route("/plan/{ns}/{id}/decide", post(decide))
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("审批页：http://{addr}  （身份 {user}，按 Ctrl+C 退出）");
+    println!("审批页（身份 {user}，按 Ctrl+C 退出）。请在浏览器里打开下面的一次性登录链接，只能用一次：");
+    println!("  http://{addr}/login/{token}");
+    println!("不要把这个链接交给 AI 助手；AI 助手应以单独的系统用户运行，读不到本终端和管理员的 kubeconfig。");
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn h(pairs: &[(header::HeaderName, &str)]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        for (k, v) in pairs {
+            m.append(k.clone(), v.parse().unwrap());
+        }
+        m
+    }
+
+    #[test]
+    fn only_local_host_and_origin() {
+        assert!(host_ok(&h(&[(header::HOST, "127.0.0.1:8080")]), 8080));
+        assert!(host_ok(&h(&[(header::HOST, "localhost:8080")]), 8080));
+        assert!(!host_ok(&h(&[(header::HOST, "evil.example:8080")]), 8080));
+        assert!(!host_ok(&h(&[(header::HOST, "127.0.0.1:9090")]), 8080));
+        assert!(!host_ok(&HeaderMap::new(), 8080));
+        assert!(origin_ok(&h(&[(header::ORIGIN, "http://127.0.0.1:8080")]), 8080));
+        assert!(!origin_ok(&h(&[(header::ORIGIN, "http://evil.example")]), 8080));
+        assert!(!origin_ok(&HeaderMap::new(), 8080));
+    }
+
+    #[test]
+    fn session_cookie_parsed() {
+        assert_eq!(session_of(&h(&[(header::COOKIE, "a=1; fuheng_console=abc; b=2")])), Some("abc".into()));
+        assert_eq!(session_of(&h(&[(header::COOKIE, "a=1")])), None);
+    }
 }

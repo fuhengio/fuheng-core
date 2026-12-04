@@ -148,5 +148,6 @@ echo
 echo "下一步："
 echo "  1. 给 AI 助手签发身份：  fuheng agent create harness -t <租户> -o harness.kubeconfig"
 echo "  2. 接入 Claude Code：    claude mcp add fuheng -- fuheng mcp --kubeconfig harness.kubeconfig"
-echo "  3. 打开审批页：          fuheng console   （在本机浏览器访问 http://127.0.0.1:7788）"
+echo "  3. 打开审批页：          fuheng console   （用浏览器打开终端里显示的一次性登录链接）"
+echo "     注意：AI 助手要以单独的系统用户运行，读不到管理员的 kubeconfig 和运行审批页的终端"
 echo "  4. 浏览器信任平台根证书：fuheng ca > fuheng-ca.pem，导入后可直接访问 https://<应用>.<租户>.$BASE_DOMAIN"
