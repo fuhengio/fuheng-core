@@ -77,6 +77,18 @@ pub struct OpRecord {
     pub rollback_safe: bool,
     pub started: i64,
     pub finished: Option<i64>,
+    /// 截止时间（Unix 秒，契约 L6）：请求带了 deadline 用请求的，否则按方法的默认超时
+    #[serde(default)]
+    pub deadline: Option<i64>,
+}
+
+/// 契约 semantics.md 方法表的默认超时（秒）
+pub fn default_timeout_secs(method: &str) -> i64 {
+    match method {
+        "Install" => 600,
+        "Stop" => 120,
+        _ => 300,
+    }
 }
 
 impl OpRecord {
@@ -202,6 +214,7 @@ impl Store {
             rollback_safe: true,
             started: unix_now(),
             finished: None,
+            deadline: None,
         };
         g.busy.insert(op.job.instance.clone());
         g.by_key.insert(key.to_string(), op.id.clone());
@@ -235,7 +248,7 @@ impl Store {
                     op.state = State::Failed as i32;
                     op.error = Some((e.code as i32, e.message, e.retryable));
                     op.retry_safe = e.retry_safe;
-                    op.rollback_safe = e.retry_safe;
+                    op.rollback_safe = e.rollback_safe;
                 }
             }
             let op = op.clone();
@@ -281,16 +294,22 @@ pub struct OpError {
     pub code: Code,
     pub message: String,
     pub retryable: bool,
-    /// 失败时是否没留下半成品（契约 L4）
+    /// 原样重试是否安全：失败时没留下会妨碍重试的半成品（契约 L4）
     pub retry_safe: bool,
+    /// 按上一版描述恢复是否安全（契约 L4）。两者都为 false 时内核冻结该实例（K4）
+    pub rollback_safe: bool,
 }
 
 impl OpError {
     pub fn new(code: Code, message: impl Into<String>) -> Self {
-        OpError { code, message: message.into(), retryable: false, retry_safe: true }
+        OpError { code, message: message.into(), retryable: false, retry_safe: true, rollback_safe: true }
     }
     pub fn retryable(code: Code, message: impl Into<String>) -> Self {
-        OpError { code, message: message.into(), retryable: true, retry_safe: true }
+        OpError { code, message: message.into(), retryable: true, retry_safe: true, rollback_safe: true }
+    }
+    /// 留下了半成品、既不能重试也不能按上一版恢复：需要人工处理
+    pub fn needs_human(code: Code, message: impl Into<String>) -> Self {
+        OpError { code, message: message.into(), retryable: false, retry_safe: false, rollback_safe: false }
     }
 }
 

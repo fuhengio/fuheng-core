@@ -1,0 +1,93 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 数据分级到模型路由的权威映射。
+# 运行时由内核按 evaluation 一节的顺序求值：矩阵是最终裁决，Policy 只能在矩阵允许的范围内选择。
+# 对应架构文档 4.3、9.1、9.2、10.4，以及闸门 G01。
+apiVersion: fuheng.dev/v0
+kind: RoutingMatrix
+
+# 各列取值登记在 enums.yaml 的 route_cloud、route_local、route_external_harness、route_cache。
+# 校验器里另有一份"最低严格程度"，本表只能比它更严，不能更松。
+matrix:
+  public:       { cloud: allow,           local: allow, external_harness: allow,       semantic_cache: allow }
+  internal:     { cloud: allow_residency, local: allow, external_harness: allow_quota, semantic_cache: allow }
+  confidential: { cloud: deny,            local: allow, external_harness: deny,        semantic_cache: deny }
+  personal:     { cloud: deny,            local: allow, external_harness: deny,        semantic_cache: deny }
+
+# 各取值的确切含义
+definitions:
+  cloud:
+    allow: 可以送往任何已登记且允许该分级的云端模型
+    allow_residency: >-
+      只能送往同时满足三个条件的云端模型：模型声明了 residency；模型的 allowedDataClasses 包含该分级；
+      所选供应商的 regions 全部在 residency 之内。没有满足条件的候选时视为云端不可用。
+    deny: 不得送往云端模型
+  local:
+    allow: 可以送往本地模型
+  external_harness:
+    allow: 可以返回内容
+    allow_quota: 可以返回内容，受会话累计出站量限制；没有配额策略时使用下面的默认上限
+    deny: >-
+      不返回任何内容及其变换形式。只返回操作是否成功和记录条数。
+      脱敏串、标识、哈希、向量、聚合统计都算内容的变换形式，同样不返回。
+  semantic_cache:
+    allow: 可以进语义缓存
+    deny: 不进语义缓存
+
+# "非敏感"的定义
+non_sensitive: [public, internal]
+
+# 运行时求值顺序（内核必须按此实现；参考实现见 tools/validate.py 的 route 函数，用例见 examples/routing-cases.yaml）
+evaluation:
+  steps:
+    - 1. 取本次调用涉及的全部数据的分级，以其中最高的一级为准；不涉及任何数据时按 public
+    - 2. 按矩阵得出允许的去向：cloud 一列不是 deny 且存在满足条件的云端模型时允许云端；本地模型可用时允许本地
+    - 3. 按顺序匹配 Policy 的规则，取第一条匹配的；都不匹配时取 Policy 的 default；没有 Policy 时取部署形态的默认路由
+    - 4. 策略选择云端而矩阵不允许云端时，改走本地；本地不可用则拒绝
+    - 5. 策略选择本地而本地不可用时，拒绝，不得改走云端
+  class_of_request: highest
+  rule_match: first_match
+  matrix_precedence: final
+  on_cloud_not_allowed: fallback_local
+  on_local_unavailable: reject
+
+# 策略要求走本地而本地模型不可用时的行为。不得改发云端。
+on_local_unavailable: reject
+
+# 外部 Harness 的出站限制
+external_harness:
+  # 没有配额策略时的默认会话累计上限（字节）。暂定值。
+  default_egress_bytes_per_session: 1048576
+  # 取值为 deny 时允许返回的东西
+  deny_returns: [status, count]
+
+# 分级的确定方式
+classification:
+  # 开发 Agent 推断分级时从严：含客户资料、人员信息、联系方式、证件、交易、凭据的数据不得推断为 public 或 internal
+  inferred_by_agent: conservative
+  # 推断出的分级要用业务语言回到用户确认后才写入描述
+  user_confirmation_required: true
+  # 导入老系统时，每个 Data 对象都要显式给出分级，不静默套用默认值
+  import_requires_explicit_class: true
+  # 运行时遇到无法解析的分级时按这一级处理
+  unresolved_as: personal
+
+# 运行时无法解析分级时按这一级处理（与 classification.unresolved_as 相同，供校验器引用）
+unresolved_as: personal
+
+# 各部署形态的默认路由。离线形态下云端不可达，默认本地。
+default_route:
+  cloud_hosted: cloud
+  private_online: cloud
+  private_offline: local
+
+# 分级粒度。v0 只支持对象级：一个 Data 对象只有一个分级。
+granularity: object
+
+# 语义缓存键的组成。confidential 和 personal 的内容不进缓存，所以键里不需要数据主体标识。
+semantic_cache_key: [tenant, provider, model_version, data_class]
+
+# 备份与副本的去向（本表只管模型调用和外部 Harness；日志、错误信息等其他出站通道见 README 的已知缺口）
+backup_destination:
+  rule: 备份只能写入平台的对象存储，并用所属租户的密钥加密

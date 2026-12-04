@@ -585,6 +585,26 @@ pub async fn serve(client: Client) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// 代码里的分级白名单和默认出站上限必须与契约的路由矩阵一致：契约改了而代码没跟上时，这里会失败
+    #[test]
+    fn matches_contract_routing_matrix() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contract/registry/routing-matrix.yaml");
+        let m: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(path).expect("读取契约副本")).unwrap();
+        let mut open: Vec<String> = m["matrix"]
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| v["external_harness"].as_str() != Some("deny"))
+            .map(|(k, _)| k.as_str().unwrap().to_string())
+            .collect();
+        open.sort();
+        let mut code: Vec<String> = EXTERNAL_HARNESS_CLASSES.iter().map(|s| s.to_string()).collect();
+        code.sort();
+        assert_eq!(open, code, "external_harness 不是 deny 的分级");
+        assert_eq!(m["external_harness"]["default_egress_bytes_per_session"].as_u64(), Some(DEFAULT_EGRESS_BYTES));
+        assert_eq!(m["unresolved_as"].as_str(), Some("personal"), "无法解析的分级按 personal 处理（logs_withheld 依赖这一点）");
+    }
+
     #[test]
     fn tool_schemas_are_objects() {
         let t = tools();

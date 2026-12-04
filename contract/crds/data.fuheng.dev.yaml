@@ -238,7 +238,7 @@ spec:
                 minimum: 0
               provider:
                 type: string
-                description: 承载该对象的提供者
+                description: 承载该对象的提供者。实例建好后不再改变，更换默认提供者只影响新建的实例（lifecycle/semantics.md K8）
               instanceId:
                 type: string
                 description: 内核分配的实例编号，全局唯一（lifecycle/semantics.md K7）

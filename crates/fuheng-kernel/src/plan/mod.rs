@@ -749,8 +749,14 @@ async fn start(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Err
     }
     // 执行前重新核对前提（KN-13）：批准之后对象被别的变更改过，计划就作废
     for pre in &st.preconditions {
-        let Some(kind) = kind_of(&pre.object.kind) else { continue };
-        let Some(ns) = ns_for(&st, kind, pre.object.project.as_deref()) else { continue };
+        // 核对不了的前提不能跳过：跳过等于在不知道对象现状的情况下执行
+        let resolved = kind_of(&pre.object.kind).and_then(|k| ns_for(&st, k, pre.object.project.as_deref()).map(|ns| (k, ns)));
+        let Some((kind, ns)) = resolved else {
+            st.status = Some("superseded".into());
+            st.message = Some(format!("无法核对前提 {} {}（类型或命名空间无法解析），计划作废，请重新提交", pre.object.kind, pre.object.name));
+            save(ctx, plan, st).await?;
+            return Ok(Action::await_change());
+        };
         let cur = objects(client, &ns, kind).get_opt(&pre.object.name).await?;
         if cur.as_ref().is_some_and(|c| c.annotations().contains_key(FROZEN_ANNOTATION)) {
             st.status = Some("superseded".into());

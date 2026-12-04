@@ -557,7 +557,7 @@ spec:
                 - frozen
                 type: string
               rollbackOf:
-                description: 如果本计划是某个计划的回滚，这里是原计划的 id。回滚计划本身不再自动回滚。
+                description: 如果本计划是某个计划的回滚，这里是原计划的 id。只能由内核写入（P9）。回滚计划本身不再自动回滚。
                 type: string
                 pattern: ^plan-[0-9a-z]{8,}$
               message:

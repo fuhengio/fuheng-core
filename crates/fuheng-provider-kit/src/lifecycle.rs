@@ -137,16 +137,23 @@ impl<E: Engine> Provider<E> {
     /// 登记并在后台执行；返回登记结果对应的操作
     async fn submit(&self, ctx: &pb::OperationContext, job: Job) -> pb::Operation {
         let fp = short_hash(&serde_json::to_string(&job).unwrap_or_default(), 64);
+        // 试运行：做与正式执行相同的校验，但不改变任何状态（契约 L5）
         if ctx.dry_run {
-            let mut op = fuheng_proto::failed(new_id(), Code::Unspecified, String::new(), false);
-            op.state = State::Succeeded as i32;
-            op.error = None;
-            op.outputs = HashMap::from([("plan".into(), format!("{} 实例 {}", job.method, job.instance))]);
-            return op;
+            return match self.preflight(&job).await {
+                Ok(what) => {
+                    let mut op = fuheng_proto::failed(new_id(), Code::Unspecified, String::new(), false);
+                    op.state = State::Succeeded as i32;
+                    op.error = None;
+                    op.outputs = HashMap::from([("plan".into(), what)]);
+                    op
+                }
+                Err(e) => fuheng_proto::failed(new_id(), e.code, e.message, e.retryable),
+            };
         }
         match self.kit.store.admit(&ctx.idempotency_key, fp, job).await {
             Admit::Existing(op) => op,
-            Admit::New(rec) => {
+            Admit::New(mut rec) => {
+                rec.deadline = ctx.deadline.as_ref().map(|d| d.seconds);
                 let op = rec.to_pb();
                 self.spawn(rec);
                 op
@@ -159,13 +166,59 @@ impl<E: Engine> Provider<E> {
         tokio::spawn(async move {
             let id = rec.id.clone();
             info!(op = %id, method = %rec.job.method, instance = %rec.job.instance, "开始执行");
-            let res = me.run(&id, &rec.job).await;
+            // 截止时间到了就停下并报告 DEADLINE_EXCEEDED（契约 L6）。各引擎的步骤可以原样重跑，所以重试与恢复都安全（L4）。
+            // 适配器重启后续跑的操作按开始时间加默认超时计算
+            let deadline = rec.deadline.unwrap_or(rec.started + crate::store::default_timeout_secs(&rec.job.method));
+            let left = std::time::Duration::from_secs((deadline - crate::store::unix_now()).max(1) as u64);
+            let res = match tokio::time::timeout(left, me.run(&id, &rec.job)).await {
+                Ok(r) => r,
+                Err(_) => Err(OpError::retryable(Code::DeadlineExceeded, format!("{} 超过截止时间，已停止", rec.job.method))),
+            };
             match &res {
                 Ok(_) => info!(op = %id, "执行成功"),
                 Err(e) => warn!(op = %id, error = %e, "执行失败"),
             }
             me.kit.store.finish(&id, res).await;
         });
+    }
+
+    /// 试运行的校验：与 run 的前置检查一致，只读不写
+    async fn preflight(&self, job: &Job) -> Result<String, OpError> {
+        let kit = &*self.kit;
+        let existing = kit.store.placement(&job.instance).await;
+        match job.method.as_str() {
+            "Install" | "Configure" => {
+                if job.method == "Configure" && existing.is_none() {
+                    return Err(OpError::new(Code::PreconditionFailed, "实例不存在，请先 Install"));
+                }
+                if let Some(old) = &existing {
+                    owned_by(old, job)?;
+                }
+                secret_in_scope(job)?;
+                self.engine.validate(job)?;
+                let (user, _) = read_account(&kit.client, &job.secret_ref).await?;
+                if let Some(old) = &existing
+                    && !old.username.is_empty()
+                    && old.username != user
+                {
+                    return Err(OpError::new(Code::InvalidArgument, "不能更换已有实例的账号名，只能更换口令"));
+                }
+                Ok(format!("{} 实例 {}（{}）", job.method, job.instance, if existing.is_some() { "更新已有实例" } else { "新建" }))
+            }
+            "Start" | "Stop" => {
+                let p = self.known(&job.instance).await?;
+                owned_by(&p, job)?;
+                Ok(format!("{} 实例 {}", job.method, job.instance))
+            }
+            "Uninstall" => match &existing {
+                None => Ok(format!("实例 {} 已不存在，无需操作", job.instance)),
+                Some(p) => {
+                    owned_by(p, job)?;
+                    Ok(format!("移除实例 {}，{}", job.instance, if job.keep_data { "保留数据" } else { "连同数据" }))
+                }
+            },
+            other => Err(OpError::new(Code::Unsupported, format!("托管级提供者不支持 {other}"))),
+        }
     }
 
     async fn run(&self, op: &str, job: &Job) -> Result<HashMap<String, String>, OpError> {

@@ -1,0 +1,117 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 权威枚举表。全规范中所有枚举值的唯一出处。
+# schema 里的 enum 用 x-enum-ref 指向这里的键，tools/validate.py 校验两边一致。
+apiVersion: fuheng.dev/v0
+kind: EnumRegistry
+
+enums:
+  # ---- 对象与作用域 ----
+  kind: [App, Data, Model, Job, Route, Policy, Agent, Credential]
+  scope: [tenant, platform]
+  env: [dev, preview, prod]
+
+  # ---- 数据 ----
+  data_class: [public, internal, confidential, personal]
+  data_model: [relational, timeseries, graph, document, vector, kv, queue, analytics, search, object, coordination]
+  data_protocol: [postgres, mysql, mongodb, redis, amqp, rocketmq, qdrant, clickhouse, elasticsearch, s3, zookeeper, nacos]
+  data_instance: [shared, dedicated]
+  data_scale: [auto, manual]
+  # 对象状态里的阶段，见 schemas/status.schema.yaml
+  object_phase: [Pending, Progressing, Running, Failed, Unsupported, Deleting]
+
+  # ---- 路由矩阵各列的取值（按从松到严排列）----
+  route_cloud: [allow, allow_residency, deny]
+  route_local: [allow]
+  route_external_harness: [allow, allow_quota, deny]
+  route_cache: [allow, deny]
+  route_outcome: [cloud, local, reject]
+
+  # ---- 应用、任务、入口 ----
+  app_source_type: [repo, image, artifact]
+  log_level: [debug, info, warn, error]
+  performance_profile: [standard, performance]
+  job_type: [once, cron, workflow]
+  route_type: [http, tcp, udp]
+  tls_mode: [auto, custom, none]
+
+  # ---- 模型与 Agent ----
+  model_location: [cloud, local]
+  model_purpose: [chat, embedding]
+  routing_strategy: [cost_then_latency, latency_then_cost, fixed_order]
+  agent_type: [business, developer, operations]
+  intent_tool: [plan, apply, status, diagnose, catalog, query]
+  data_access_mode: [read, write_via_branch]
+  sandbox_kind: [microvm, hardened_container, none]
+  harness_origin: [native, external]
+
+  # ---- 策略与凭证 ----
+  policy_type: [model_routing, approval, quota, network]
+  approval_mode: [auto, policy, human]
+  secret_type: [password, token, certificate, registry, dns_provider, generic]
+
+  # ---- 提供者与契约 ----
+  provider_form: [service, wasm, builtin]
+  conformance_level: [hosted, full]
+  conformance_status: [pending, passed, failed]
+  arch: [amd64, arm64]
+
+  # ---- 应用市场 ----
+  package_kind: [capability, app]
+  license_type: [open_source, commercial]
+  pricing_model: [free, subscription, usage, one_time]
+  trust_tier: [community, verified, certified]
+
+  # ---- 部署 ----
+  deployment_form: [cloud_hosted, private_online, private_offline]
+  size_profile: [micro, small, standard, cluster]
+  isolation_level: [shared, isolated, dedicated]
+
+  # ---- 动作与计划 ----
+  risk_level: [low, mid, high]
+  action_kind: [recovery, adjust, change]
+  reversibility: [reversible, conditional, restore_only, irreversible, no_snapshot]
+  plan_status: [draft, pending_approval, approved, rejected, expired, superseded, executing, succeeded, failed, rolling_back, rolled_back, frozen]
+  step_status: [pending, running, succeeded, failed, skipped, rolled_back]
+  change_op: [create, update, delete]
+  rollback_method: [snapshot, reverse_plan, none]
+  actor_type: [human, agent, system]
+
+  # ---- 计量 ----
+  metering_item:
+    - cpu_core_seconds
+    - memory_gb_hours
+    - gpu_card_seconds
+    - storage_local_gb_hours
+    - storage_object_hot_gb_hours
+    - storage_object_cold_gb_hours
+    - storage_backup_gb_hours
+    - network_egress_gb
+    - ingress_requests
+    - model_input_tokens
+    - model_output_tokens
+    - agent_runs
+    - agent_tool_calls
+    - sandbox_seconds
+    - build_seconds
+    - artifact_storage_gb_hours
+    - external_harness_egress_bytes
+  metering_source: [node_agent, model_gateway, ingress_gateway, build, access_layer]
+
+# 数据模型允许使用的协议。Data 对象的 protocol 必须在所选 model 的列表内。
+model_protocols:
+  relational: [postgres, mysql]
+  timeseries: [postgres]
+  graph: [postgres]
+  document: [mongodb]
+  vector: [postgres, qdrant]
+  kv: [redis]
+  queue: [postgres, amqp, rocketmq]
+  analytics: [postgres, clickhouse]
+  search: [postgres, elasticsearch]
+  object: [s3]
+  coordination: [zookeeper, nacos]
+
+# 数据模型与能力标识一一对应：model 取值 X 对应能力 data.X。
+# 能力目录见 capabilities.yaml。

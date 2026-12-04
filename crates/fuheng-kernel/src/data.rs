@@ -12,6 +12,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use fuheng_api::{
     Credential, Data, DataStatus, KERNEL_MANAGER, Phase,
     data::{Endpoint, OperationRef},
+    plan::FROZEN_ANNOTATION,
     keystore::{KEYSTORE_LABEL, credential_secret, data_secret, secret_ref},
     labels,
 };
@@ -116,6 +117,11 @@ async fn adoptable(ctx: &Ctx, data: &Data) -> Result<Option<Released>, Error> {
     Ok(Some(r))
 }
 
+/// 契约 L4、K4：失败的操作 retry_safe 与 rollback_safe 都为 false 时冻结实例
+fn needs_freeze(op: &pb::Operation) -> bool {
+    State::try_from(op.state).is_ok_and(|s| s == State::Failed || s == State::Partial) && !op.retry_safe && !op.rollback_safe
+}
+
 fn context(key: String, o: &Owner) -> Option<pb::OperationContext> {
     // 由计划写入的对象，幂等键形如 <计划编号>/<步骤编号>/<方法名>（契约 K2、K7）
     let mut parts = key.splitn(3, '/');
@@ -203,6 +209,14 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
         async move { write_status(&ctx.client, data.as_ref(), data.status.as_ref(), &st).await }
     };
 
+    // 能力包报告过"既不能重试也不能恢复"的实例：不再发起任何会改变状态的调用，删除也不例外，等人工解除（契约 K4）
+    if let Some(f) = data.annotations().get(FROZEN_ANNOTATION) {
+        let msg = format!("已冻结（{f}），不再调用能力包；人工处理后删除注解 {FROZEN_ANNOTATION} 解除");
+        if cur.message.as_deref() != Some(msg.as_str()) {
+            write(DataStatus { phase: Phase::Failed, message: Some(msg), endpoint: cur.endpoint.clone(), ..base }).await?;
+        }
+        return Ok(Action::await_change());
+    }
     if data.metadata.deletion_timestamp.is_some() {
         return delete(&data, &ctx, &cur, &inst).await;
     }
@@ -326,6 +340,13 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
             return Ok(Action::requeue(Duration::from_secs(2)));
         }
         if State::try_from(op.state) != Ok(State::Succeeded) {
+            if needs_freeze(&op) {
+                let mark = format!("provider:{}", op_ref.id);
+                set_annotations(&ctx, &data, json!({ FROZEN_ANNOTATION: mark })).await?;
+                let msg = format!("{} 失败且能力包报告无法重试、无法恢复，已冻结转人工：{}", op_ref.method, fuheng_proto::error_text(&op));
+                write(DataStatus { phase: Phase::Failed, message: Some(msg), operation: None, ..base }).await?;
+                return Ok(Action::await_change());
+            }
             let retryable = op.error.as_ref().is_some_and(|e| e.retryable) && attempt + 1 < MAX_ATTEMPTS;
             let msg = format!("{} 失败：{}{}", op_ref.method, fuheng_proto::error_text(&op), if retryable { "；稍后自动重试" } else { "" });
             if retryable {
@@ -526,6 +547,20 @@ async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freeze_only_when_neither_retry_nor_rollback_is_safe() {
+        let mut op = fuheng_proto::failed("op-1".into(), pb::error::Code::Internal, "x".into(), false);
+        assert!(!needs_freeze(&op), "默认失败：调用前没有改变状态，不冻结");
+        op.retry_safe = false;
+        assert!(!needs_freeze(&op), "还能按上一版恢复，不冻结");
+        op.rollback_safe = false;
+        assert!(needs_freeze(&op));
+        op.state = State::Partial as i32;
+        assert!(needs_freeze(&op));
+        op.state = State::Succeeded as i32;
+        assert!(!needs_freeze(&op));
+    }
 
     #[test]
     fn rollback_never_discards_adopted_instance() {

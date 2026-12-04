@@ -18,7 +18,7 @@ PY=python3; $PY -c "" 2>/dev/null || PY=python
 rm -rf contract/crds contract/registry contract/lifecycle
 mkdir -p contract/crds contract/registry contract/lifecycle
 cp "$SRC"/crds/*.yaml contract/crds/
-cp "$SRC"/registry/kinds.yaml "$SRC"/registry/action-classes.yaml contract/registry/
+cp "$SRC"/registry/kinds.yaml "$SRC"/registry/action-classes.yaml "$SRC"/registry/routing-matrix.yaml "$SRC"/registry/enums.yaml contract/registry/
 cp "$SRC"/lifecycle/lifecycle.proto contract/lifecycle/
 git -C "$SRC" rev-parse HEAD > contract/CONTRACT_REF
 echo "已同步契约 $(cut -c1-7 contract/CONTRACT_REF)"

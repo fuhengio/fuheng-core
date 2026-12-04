@@ -444,7 +444,7 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
     };
     let hash = hash_of(&st, &inp.desired, &inp.delete);
     st.hash = Some(hash.clone());
-    // 回滚恢复的是已经批准过的上一版，由内核直接放行（含不可逆类别时仍须人确认）
+    // 回滚恢复的是已经批准过的上一版，由内核直接放行（含不可逆类别时仍须人确认；契约 P9）
     let auto_ok = mode != "human" || (inp.rollback_of.is_some() && !irreversible);
     if auto_ok {
         st.approval = Some(Approval {
