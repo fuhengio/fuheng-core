@@ -115,10 +115,10 @@ async fn builder(cfg: &AcmeConfig) -> Result<instant_acme::AccountBuilder, AcmeE
     }
 }
 
-/// 取回已注册的账户；没有或换了证书机构时注册新账户，凭据存进 Secret
-async fn account(client: &Client, cfg: &AcmeConfig) -> Result<Account, AcmeError> {
+/// 取回已注册的账户；没有、换了证书机构或 fresh 为 true（证书机构那边已没有这个账户）时注册新账户，凭据存进 Secret
+async fn account(client: &Client, cfg: &AcmeConfig, fresh: bool) -> Result<Account, AcmeError> {
     let secrets: Api<Secret> = Api::namespaced(client.clone(), CA_NAMESPACE);
-    if let Some(s) = secrets.get_opt(ACCOUNT_SECRET).await? {
+    if !fresh && let Some(s) = secrets.get_opt(ACCOUNT_SECRET).await? {
         let d = s.data.unwrap_or_default();
         let get = |k: &str| d.get(k).map(|b| String::from_utf8_lossy(&b.0).to_string());
         if get("directory").as_deref() == Some(cfg.directory.as_str())
@@ -163,9 +163,18 @@ async fn set_challenge(client: &Client, token: &str, value: Option<&str>) -> Res
 
 /// 申请证书。返回 (证书链 PEM, 私钥 PEM, 到期时间 Unix 秒)
 pub async fn issue(client: &Client, cfg: &AcmeConfig, host: &str) -> Result<(String, String, i64), AcmeError> {
-    let acct = account(client, cfg).await?;
+    let acct = account(client, cfg, false).await?;
     let ids = [Identifier::Dns(host.to_string())];
-    let mut order = acct.new_order(&NewOrder::new(&ids)).await.map_err(err("下单失败"))?;
+    let mut order = match acct.new_order(&NewOrder::new(&ids)).await {
+        Ok(o) => o,
+        // 证书机构那边已没有这个账户（被停用、测试用证书机构重启等）：重新注册后再下单
+        Err(e) if e.to_string().contains("accountDoesNotExist") => {
+            info!(directory = %cfg.directory, "证书机构那边已没有保存的 ACME 账户，重新注册");
+            let acct = account(client, cfg, true).await?;
+            acct.new_order(&NewOrder::new(&ids)).await.map_err(err("下单失败"))?
+        }
+        Err(e) => return Err(err("下单失败")(e)),
+    };
     let mut tokens = Vec::new();
     let result = async {
         let mut authzs = order.authorizations();

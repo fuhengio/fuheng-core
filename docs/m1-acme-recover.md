@@ -15,7 +15,7 @@ M1 里程碑评审（M-04）指出两处缺口：入口的证书只能由平台�
 
 - **配置**：`fuheng install --acme-directory letsencrypt --acme-email ops@example.com`（或 `letsencrypt-staging`、任意 ACME 目录地址；`off` 关闭）。设置存在 `fuheng-system/fuheng-config` 里，重新安装时不给这几个参数就沿用原来的。使用自建证书机构时用 `--acme-ca-file` 给出它的根证书。单机安装脚本对应 `--acme`、`--acme-email`。
 - **验证**：内核向证书机构下单，把验证令牌写进 `fuheng-system/fuheng-acme-challenges`；入口网关监听这张表，在 80 端口应答 `/.well-known/acme-challenge/<令牌>`（这类请求不重定向到 HTTPS）。验证完成后令牌即删除。
-- **账号**：首次申请时注册，密钥存在 `fuheng-system/fuheng-acme-account`（Secret），换证书机构地址时重新注册。
+- **账号**：首次申请时注册，密钥存在 `fuheng-system/fuheng-acme-account`（Secret），换证书机构地址、或证书机构那边已没有这个账户（被停用、测试用证书机构重启）时重新注册。
 - **续期**：沿用平台证书的规则，到期前 30 天重新申请；证书的签发方记在 Secret 的 `fuheng.dev/tls-issuer` 注解里，配置改变（开启或关闭 ACME）后下一次协调即换成对应来源的证书。
 - **申请失败**：手上还有没过期的证书（如续期时）就继续用；没有就先用平台根证书签发一张顶上，入口仍可用 HTTPS 访问。两种情况下，Route 的状态说明里写明失败原因和"15 分钟后重试"，到时自动重试。失败不影响别的入口。
 
@@ -54,4 +54,4 @@ M1 未做的恢复类与调整类动作：`recover.failover`（数据库主备�
 - 模拟一小时内已补过 6 次，再改少时不补、保持 1，状态说明转人工，有 `RecoverRefused` 告警事件；清掉记录后恢复补回；
 - 应用 `stuck` 的页面放在 Pod 级的 `/dev/shm` 里，测试时删掉并阻止重建，容器重启修不好；内核在未就绪 20 秒后换掉这个 Pod，应用恢复，有记录和事件，事后核对通过。
 
-ACME 用 Pebble（Let's Encrypt 提供的测试用证书机构）在本机验收：`bash scripts/e2e-acme-pebble.sh`（要从 ghcr.io 拉取 Pebble 的镜像，所以不在 `e2e-all.sh` 里）。覆盖：公网域名经 HTTP-01 拿到证书、用证书机构的根证书校验通过、令牌用完即删；内网域名仍由平台根证书签发；申请失败时用平台证书顶上并写明重试时间。真实的 Let's Encrypt 签发需要公网域名和云服务器，与云上实测一并进行。
+ACME 用 Pebble（Let's Encrypt 提供的测试用证书机构）在本机验收：`bash scripts/e2e-acme-pebble.sh`（要从 ghcr.io 拉取 Pebble 的镜像，所以不在 `e2e-all.sh` 里）。覆盖：公网域名经 HTTP-01 拿到证书（本机约 10 秒）、用证书机构的根证书校验通过、令牌用完即删；内网域名仍由平台根证书签发；申请失败时用平台证书顶上并写明重试时间。真实的 Let's Encrypt 签发需要公网域名和云服务器，与云上实测一并进行。

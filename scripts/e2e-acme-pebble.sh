@@ -11,7 +11,10 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 FH=dist/fuheng
 NS=f-acme-shop-dev
-HOST=acme-e2e.fuheng-e2e.com
+# 每次用不同的域名：内核对申请失败的域名 15 分钟内不重试，上一次运行的失败不影响本次
+RUN=$(date +%s)
+HOST=acme-e2e-$RUN.fuheng-e2e.com
+FAIL_HOST=fail-e2e-$RUN.fuheng-e2e.com
 PEBBLE_IMAGE=${PEBBLE_IMAGE:-ghcr.io/letsencrypt/pebble:latest}
 CHALL_IMAGE=${CHALL_IMAGE:-ghcr.io/letsencrypt/pebble-challtestsrv:latest}
 WORK=$(mktemp -d)
@@ -67,7 +70,7 @@ spec:
         - name: challtestsrv
           image: $CHALL_IMAGE
           # 所有域名都解析到节点：入口网关用 hostPort 占用节点的 80 端口
-          args: [ -defaultIPv4, "$NODE_IP", -defaultIPv6, "", -dns01, ":8053", -http01, "", -https01, "", -tlsalpn01, "", -doh, "" ]
+          args: [ -defaultIPv4, "$NODE_IP", -defaultIPv6, "", -dnsserver, ":8053", -http01, "", -https01, "", -tlsalpn01, "", -doh, "" ]
 ---
 apiVersion: v1
 kind: Service
@@ -145,12 +148,12 @@ check "site.shop.internal 的证书来自平台根证书（$(jp $NS route site '
   "[ \"\$(jp $NS route site '{.status.tls.issuer}')\" = platform-ca ]"
 
 step "5. 申请失败：先用平台证书顶上，说明里写明重试时间"
-sed -i "s/host: site.shop.internal/host: fail-e2e.fuheng-e2e.com/" "$WORK/site.yaml"
+sed -i "s/host: site.shop.internal/host: $FAIL_HOST/" "$WORK/site.yaml"
 # 让 Pebble 的验证落空：测试 DNS 把这个域名解析到一个不存在的地址
 kubectl -n acme-test port-forward svc/challtestsrv 18055:8055 >/dev/null 2>&1 &
 PF=$!
 sleep 2
-curl -s -X POST -d '{"host":"fail-e2e.fuheng-e2e.com","addresses":["192.0.2.1"]}' http://127.0.0.1:18055/add-a >/dev/null
+curl -s -X POST -d '{"host":"'"$FAIL_HOST"'","addresses":["192.0.2.1"]}' http://127.0.0.1:18055/add-a >/dev/null
 kill $PF 2>/dev/null
 $FH apply -f "$WORK/site.yaml" --approve --wait --timeout 120 >/dev/null 2>&1
 for i in $(seq 1 90); do jp $NS route site '{.status.message}' | grep -q 重试 && break; sleep 2; done
