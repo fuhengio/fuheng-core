@@ -120,6 +120,12 @@ pub async fn reconcile(plan: Arc<Plan>, ctx: Arc<Ctx>) -> Result<Action, Error> 
     }
 }
 
+/// 计划是不是某个计划的回滚：只认内核自己生成的回滚计划。
+/// 标签任何提交者都能写，不核对提交者，Agent 就能给自己的计划贴上回滚标签换取自动放行
+fn rollback_parent(plan: &Plan) -> Option<String> {
+    (plan.spec.requested_by == KERNEL_USER).then(|| plan.labels().get(ROLLBACK_OF_LABEL).cloned()).flatten()
+}
+
 async fn save(ctx: &Ctx, plan: &Plan, st: PlanStatus) -> Result<(), Error> {
     write_status(&ctx.client, plan, plan.status.as_ref(), &st).await
 }
@@ -378,7 +384,7 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
         expires_at: rfc3339(now + PLAN_TTL_SECS),
         rules,
         recent_auto_score: recent,
-        rollback_of: plan.labels().get(ROLLBACK_OF_LABEL).cloned(),
+        rollback_of: rollback_parent(plan),
         desired: plan.spec.desired.clone(),
         delete: serde_json::to_value(&plan.spec.delete).unwrap_or_default(),
     };
@@ -705,7 +711,7 @@ async fn decide(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Er
 /// 命名空间里另一个正在执行的计划（回滚计划与其原计划互不阻塞）
 async fn busy_with(client: &Client, plan: &Plan) -> Result<Option<String>, Error> {
     let me = plan.name_any();
-    let parent = plan.labels().get(ROLLBACK_OF_LABEL).cloned();
+    let parent = rollback_parent(plan);
     let api: Api<Plan> = Api::namespaced(client.clone(), &plan.namespace().unwrap_or_default());
     for p in api.list(&ListParams::default()).await?.items {
         let name = p.name_any();
@@ -847,7 +853,7 @@ async fn step(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Erro
                 // 回滚删除的是失败计划自己新建的数据对象时，实例和数据卷一并清掉，不留遗留：
                 // 这些数据只存在于失败的那次执行里。原本就有的数据对象不会走到这里（回滚恢复的是上一版）
                 if s.object.kind == "Data"
-                    && let Some(parent) = plan.labels().get(ROLLBACK_OF_LABEL)
+                    && let Some(parent) = rollback_parent(plan)
                     && let Some(cur) = objects(client, &ns, kind).get_opt(&s.object.name).await?
                     && cur.annotations().get(PLAN_STEP_ANNOTATION).is_some_and(|a| a.starts_with(&format!("{parent}/")))
                 {
@@ -1031,6 +1037,22 @@ async fn watch_rollback(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Ac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_label_trusted_only_from_kernel() {
+        let mk = |who: &str| Plan {
+            metadata: ObjectMeta {
+                name: Some("plan-y".into()),
+                labels: Some(BTreeMap::from([(ROLLBACK_OF_LABEL.into(), "plan-x".into())])),
+                ..Default::default()
+            },
+            spec: PlanSpec { requested_by: who.into(), ..Default::default() },
+            status: None,
+        };
+        assert_eq!(rollback_parent(&mk(KERNEL_USER)), Some("plan-x".into()));
+        assert_eq!(rollback_parent(&mk("system:serviceaccount:f-acme:agent-harness")), None);
+        assert_eq!(rollback_parent(&mk("system:admin")), None);
+    }
 
     #[test]
     fn zero_resources_found() {

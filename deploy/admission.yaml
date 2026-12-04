@@ -59,6 +59,14 @@ spec:
         (object.spec.approval.by == request.userInfo.username &&
          !request.userInfo.username.startsWith('system:serviceaccount:'))
       message: 计划只能由人以本人身份批准或驳回；Agent 与服务账号不能批准
+    # 回滚计划由内核放行，回滚标签只能由内核写，提交者不能给自己的计划贴上它换取放行
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:fuheng-system:fuheng-kernel' ||
+        !has(object.metadata.labels) || !('fuheng.dev/rollback-of' in object.metadata.labels) ||
+        (request.operation == 'UPDATE' && has(oldObject.metadata.labels) &&
+         'fuheng.dev/rollback-of' in oldObject.metadata.labels &&
+         oldObject.metadata.labels['fuheng.dev/rollback-of'] == object.metadata.labels['fuheng.dev/rollback-of'])
+      message: 标签 fuheng.dev/rollback-of 只能由内核写入：回滚计划由内核在执行失败时自动生成
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
