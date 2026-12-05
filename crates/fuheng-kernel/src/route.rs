@@ -16,7 +16,7 @@ use fuheng_api::{
 };
 use k8s_openapi::api::{
     apps::v1::Deployment,
-    core::v1::{ConfigMap, Secret},
+    core::v1::{ConfigMap, Secret, Service},
 };
 use kube::{
     Resource, ResourceExt,
@@ -170,7 +170,13 @@ async fn ensure_tls(
                 }
                 // 公共证书暂时拿不到：已有还没过期的证书（包括快到期的公共证书）就继续用，没有就先签一张平台证书，入口不至于不可用
                 if let Some((issuer, t)) = &current {
-                    let note = note.map(|m| if issuer == ACME { format!("{m}；继续使用现有证书") } else { format!("{m}；暂用平台证书，浏览器会提示不受信任") });
+                    let note = note.map(|m| {
+                        if issuer == ACME {
+                            format!("{m}；继续使用现有证书")
+                        } else {
+                            format!("{m}；暂用平台证书，浏览器会提示不受信任")
+                        }
+                    });
                     return Ok(Ok((Some(status(issuer, Some(*t))), note)));
                 }
                 note = note.map(|m| format!("{m}；暂用平台证书，浏览器会提示不受信任"));
@@ -248,7 +254,20 @@ pub async fn reconcile(route: Arc<Route>, ctx: Arc<Ctx>) -> Result<Action, Error
         write(RouteStatus { phase: Phase::Failed, message: Some(msg), ..base }).await?;
         return Ok(Action::requeue(Duration::from_secs(30)));
     };
-    let backend = Backend { service: format!("{}.{ns}.svc", target.app), port: port.port as i64 };
+    let service = format!("{}.{ns}.svc", target.app);
+    // 端口号改了（含回滚改回去）：Service 还没开出新端口、或刚开出来转发规则可能还没生效时，入口先留在旧端口，
+    // 否则这段时间打到入口的请求会落到不存在的端口上卡住。旧端口在入口切走之前由 App 那边保留
+    let prev = route.status.as_ref().and_then(|s| s.backend.as_ref()).filter(|b| b.service == service).map(|b| b.port);
+    let mut port_no = port.port as i64;
+    let mut held = false;
+    if let Some(prev) = prev.filter(|p| *p != port_no)
+        && let Some(svc) = Api::<Service>::namespaced(ctx.client.clone(), &ns).get_opt(&target.app).await?
+        && hold_old_port(&svc, prev, port_no, k8s_openapi::jiff::Timestamp::now().as_second())
+    {
+        port_no = prev;
+        held = true;
+    }
+    let backend = Backend { service, port: port_no };
     let base = RouteStatus { backend: Some(backend), ..base };
 
     let (tls, tls_note) = match ensure_tls(&ctx, &route, &host, &owner.tenant).await? {
@@ -272,9 +291,18 @@ pub async fn reconcile(route: Arc<Route>, ctx: Arc<Ctx>) -> Result<Action, Error
     };
     let running = st.phase == Phase::Running;
     write(st).await?;
+    if held {
+        return Ok(Action::requeue(Duration::from_secs(1)));
+    }
     // 证书续期与应用状态都要定期回看
     // 公共证书暂时没申请到时，过了退避期再试
-    Ok(Action::requeue(Duration::from_secs(if !running { 5 } else if tls_note.is_some() { 300 } else { 3600 })))
+    Ok(Action::requeue(Duration::from_secs(if !running {
+        5
+    } else if tls_note.is_some() {
+        300
+    } else {
+        3600
+    })))
 }
 
 /// 描述里指定的域名能不能用：不能落在平台分给其他租户的子域名下，也不能和别的入口重复
@@ -294,6 +322,23 @@ pub async fn host_conflict(ctx: &Ctx, tenant: &str, ns: &str, name: &str, host: 
     Ok(None)
 }
 
+/// Service 刚开出的端口给转发规则留出生效的时间（秒）
+const PORT_SETTLE_SECONDS: i64 = 2;
+
+/// 入口是否还要留在旧端口：Service 仍有旧端口，而新端口还没有，或 Service 刚改过（不到 PORT_SETTLE_SECONDS 秒）
+fn hold_old_port(svc: &Service, old: i64, new: i64, now: i64) -> bool {
+    let ports = svc.spec.as_ref().and_then(|s| s.ports.as_ref());
+    let has = |p: i64| ports.is_some_and(|ps| ps.iter().any(|x| x.port as i64 == p));
+    if !has(old) {
+        return false;
+    }
+    if !has(new) {
+        return true;
+    }
+    let changed = svc.metadata.managed_fields.iter().flatten().filter_map(|m| m.time.as_ref()).map(|t| t.0.as_second()).max();
+    changed.is_some_and(|t| now - t < PORT_SETTLE_SECONDS)
+}
+
 /// 应用的 Deployment 是否还有就绪副本
 async fn serving(ctx: &Ctx, ns: &str, app: &str) -> Result<bool, Error> {
     let d = Api::<Deployment>::namespaced(ctx.client.clone(), ns).get_opt(app).await?;
@@ -306,6 +351,28 @@ mod tests {
 
     fn route(y: &str) -> Route {
         Route::new("web", serde_yaml::from_str(y).unwrap())
+    }
+
+    #[test]
+    fn port_switch_waits_for_service() {
+        let svc = |ports: &[i64], at: &str| -> Service {
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": "web", "managedFields": [{ "manager": "x", "operation": "Apply", "time": at }] },
+                "spec": { "ports": ports.iter().map(|p| serde_json::json!({ "port": p })).collect::<Vec<_>>() }
+            }))
+            .unwrap()
+        };
+        let t = k8s_openapi::jiff::Timestamp::from_second(1_000_000).unwrap();
+        let at = t.to_string();
+        let now = t.as_second();
+        // 新端口还没开出来：留在旧端口
+        assert!(hold_old_port(&svc(&[8081], &at), 8081, 80, now + 60));
+        // 新旧都在、刚改过：再等一会
+        assert!(hold_old_port(&svc(&[80, 8081], &at), 8081, 80, now + 1));
+        // 新旧都在、已过等待时间：切过去
+        assert!(!hold_old_port(&svc(&[80, 8081], &at), 8081, 80, now + 2));
+        // 旧端口已经没了：留着也没用，直接切
+        assert!(!hold_old_port(&svc(&[80], &at), 8081, 80, now));
     }
 
     #[test]
