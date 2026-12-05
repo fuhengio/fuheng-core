@@ -54,7 +54,7 @@ out=$(mcp tools/list catalog '{}' catalog '{"topic":"Route"}' apply "{\"descript
 echo "$out" | grep -E '^==|计划 plan|提交者|审批|结果|访问地址' | sed 's/^/    /'
 check "MCP 握手并列出 5 个意图工具" "grep -q 'tools/list：catalog、plan、apply、status、diagnose' <<<\"\$out\""
 check "目录按需披露：总览和 Route 的写法" "grep -q '先出计划' <<<\"\$out\" && grep -q 'tls: { mode: auto }' <<<\"\$out\""
-check "apply 执行完成（用时 $(printf '%.1f' "$(echo "$(date +%s.%N) - $t0" | bc)") 秒）" "grep -q '结果：计划已执行完成' <<<\"\$out\""
+check "apply 执行完成（用时 $(printf '%.1f' "$(echo "$(date +%s.%N) - $t0" | bc)") 秒）" "grep -q '结果：已经做好' <<<\"\$out\""
 check "计划记为 Agent 提交、代表 system:admin" "grep -q '提交者：system:serviceaccount:f-demo:agent-harness（代表 system:admin）' <<<\"\$out\""
 check "status 返回平台分配的域名和 HTTPS 地址" "grep -q 'https://site-shop-dev.demo.fuheng.local/' <<<\"\$out\""
 
@@ -105,8 +105,8 @@ check "不是本页发出的提交（没有 Origin）被拒绝" "[ $code = 403 ]
 curl -s -o /dev/null -b "$JAR" -H "$ORIGIN" -X POST "$U/plan/f-demo/$PID/decide" --data "csrf=$CSRF&hash=$H2&decision=approve&comment=%E5%90%8C%E6%84%8F"
 rm -f "$JAR"
 out=$(mcp status "{\"plan_id\":\"$PID\"}")
-for i in $(seq 1 120); do grep -q '计划已执行完成' <<<"$out" && break; sleep 1; out=$(mcp status "{\"plan_id\":\"$PID\"}"); done
-check "人在审批页批准后执行完成，批准人为人" "grep -q '计划已执行完成' <<<\"\$out\" && grep -q '已由 system:admin（human）批准' <<<\"\$out\""
+for i in $(seq 1 120); do grep -q '结果：已经做好' <<<"$out" && break; sleep 1; out=$(mcp status "{\"plan_id\":\"$PID\"}"); done
+check "人在审批页批准后执行完成，批准人为人" "grep -q '结果：已经做好' <<<\"\$out\" && grep -q '已由 system:admin（human）批准' <<<\"\$out\""
 check "自有域名 www.demo-shop.example 可经 HTTPS 访问" "[ \"\$(curl_gw www.demo-shop.example https -o /dev/null -w '%{http_code}')\" = 200 ]"
 
 step "6. 诊断：日志作为数据返回；机密数据不出平台"

@@ -125,16 +125,49 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-const STYLE: &str = "body{font-family:system-ui,'PingFang SC','Microsoft YaHei',sans-serif;max-width:960px;margin:24px auto;padding:0 16px;color:#111418}\
-h1{font-size:20px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:6px 8px;text-align:left;font-size:14px}\
-pre{background:#f6f7f8;padding:12px;white-space:pre-wrap}.wait{color:#C8332B;font-weight:600}\
-button{padding:6px 16px;margin-right:8px}input[type=text]{width:60%}";
+const STYLE: &str = "body{font-family:system-ui,'PingFang SC','Microsoft YaHei',sans-serif;max-width:860px;margin:24px auto;padding:0 16px;color:#111418;line-height:1.7}\
+h1{font-size:22px}h2{font-size:17px;margin-top:28px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:6px 8px;text-align:left;font-size:14px}\
+pre{background:#f6f7f8;padding:12px;white-space:pre-wrap;font-size:13px}.wait{color:#C8332B;font-weight:600}\
+.card{border:1px solid #ddd;border-radius:8px;padding:12px 16px;margin:12px 0}.card.todo{border-color:#C8332B}\
+.plain{white-space:pre-wrap;font-size:16px}.muted{color:#667;font-size:13px}\
+button{padding:10px 24px;margin-right:12px;font-size:16px;border-radius:6px;border:1px solid #999;cursor:pointer}\
+button.yes{background:#1f7a3a;color:#fff;border-color:#1f7a3a}input[type=text]{width:70%;padding:6px}\
+details{margin-top:24px}summary{cursor:pointer;color:#667}";
 
 fn page(title: &str, body: &str) -> Html<String> {
+    page_with(title, body, "")
+}
+
+/// head 里可以附加内容，如进行中时自动刷新
+fn page_with(title: &str, body: &str, head: &str) -> Html<String> {
     Html(format!(
-        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>{t} · 符衡</title><style>{STYLE}</style><body>{body}</body></html>",
+        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">{head}<title>{t} · 符衡</title><style>{STYLE}</style><body>{body}</body></html>",
         t = esc(title)
     ))
+}
+
+/// 提交者的大白话：AI 助手提交的写明代表谁
+fn by_plain(st: &fuheng_api::plan::PlanStatus) -> String {
+    match &st.created_by {
+        Some(b) if b.kind == "agent" || b.id.starts_with("system:serviceaccount:") => {
+            format!("AI 助手{}", b.on_behalf_of.as_ref().map(|o| format!("（替 {o} 办）")).unwrap_or_default())
+        }
+        Some(b) => b.id.clone(),
+        None => String::new(),
+    }
+}
+
+/// 生成时间说成“几分钟前”，避开时区
+fn time_plain(t: &str) -> String {
+    use k8s_openapi::jiff::Timestamp;
+    let Ok(at) = t.parse::<Timestamp>() else { return t.to_string() };
+    let secs = Timestamp::now().as_second() - at.as_second();
+    match secs {
+        ..60 => "刚刚".into(),
+        60..3600 => format!("{} 分钟前", secs / 60),
+        3600..86400 => format!("{} 小时前", secs / 3600),
+        _ => format!("{} 天前", secs / 86400),
+    }
 }
 
 fn fail(e: impl std::fmt::Display) -> Response {
@@ -147,36 +180,57 @@ async fn index(State(app): State<Arc<App>>) -> Response {
         Ok(l) => l.items,
         Err(e) => return fail(e),
     };
-    let mut rows: Vec<(bool, String, String)> = plans
+    let mut items: Vec<(bool, String, String)> = plans
         .iter()
         .map(|p| {
             let st = p.status.clone().unwrap_or_default();
             let waiting = st.state() == "pending_approval" && p.spec.approval.is_none();
-            let changes = st.changes.iter().map(|c| c.summary.clone()).collect::<Vec<_>>().join("；");
-            let by = st.created_by.as_ref().map(|b| format!("{}{}", b.id, b.on_behalf_of.as_ref().map(|o| format!("（代表 {o}）")).unwrap_or_default())).unwrap_or_default();
-            let row = format!(
-                "<tr><td><a href=\"/plan/{ns}/{id}\">{id}</a></td><td{cls}>{state}</td><td>{by}</td><td>{created}</td><td>{changes}</td></tr>",
-                ns = esc(&p.namespace().unwrap_or_default()),
-                id = esc(&p.name_any()),
-                cls = if waiting { " class=\"wait\"" } else { "" },
-                state = esc(st.state()),
-                by = esc(&by),
-                created = esc(st.created_at.as_deref().unwrap_or("")),
-                changes = esc(&changes),
-            );
-            (waiting, st.created_at.clone().unwrap_or_default(), row)
+            let link = format!("/plan/{}/{}", esc(&p.namespace().unwrap_or_default()), esc(&p.name_any()));
+            let html = if waiting {
+                format!(
+                    "<div class=\"card todo\"><div class=\"plain\">{}</div>\
+                     <p class=\"muted\">{} 提交，{}</p><p><a href=\"{link}\"><button class=\"yes\" type=\"button\">查看并确认</button></a></p></div>",
+                    esc(&plans::plain_summary(p)),
+                    esc(&by_plain(&st)),
+                    esc(&time_plain(st.created_at.as_deref().unwrap_or(""))),
+                )
+            } else {
+                let what = st
+                    .changes
+                    .iter()
+                    .map(|c| c.object.name.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let env = st.scope.as_ref().and_then(|s| s.env.as_deref()).map(plans::env_plain).unwrap_or("");
+                let env = env.split('（').next().unwrap_or("");
+                format!(
+                    "<tr><td>{}</td><td>{}{}</td><td>{}</td><td><a href=\"{link}\">详情</a></td></tr>",
+                    esc(&time_plain(st.created_at.as_deref().unwrap_or(""))),
+                    esc(env),
+                    if what.is_empty() { String::new() } else { format!("：{}", esc(&what)) },
+                    esc(plans::state_plain(st.state())),
+                )
+            };
+            (waiting, st.created_at.clone().unwrap_or_default(), html)
         })
         .collect();
-    // 等待批准的排前面，其余按时间倒序
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    let pending = rows.iter().filter(|r| r.0).count();
+    items.sort_by(|a, b| b.1.cmp(&a.1));
+    let todo: String = items.iter().filter(|r| r.0).map(|r| r.2.clone()).collect();
+    let done: String = items.iter().filter(|r| !r.0).take(30).map(|r| r.2.clone()).collect();
+    let todo = if todo.is_empty() {
+        "<p>现在没有要你确认的事。AI 助手准备好新的改动后，会出现在这里（页面每 10 秒自动刷新）。</p>".to_string()
+    } else {
+        todo
+    };
     let body = format!(
-        "<h1>符衡 · 计划审批</h1><p>当前身份：{}。等待批准：{pending} 个。</p>\
-         <table><tr><th>计划</th><th>状态</th><th>提交者</th><th>生成时间</th><th>变更</th></tr>{}</table>",
-        esc(&app.user),
-        rows.into_iter().map(|r| r.2).collect::<String>()
+        "<h1>符衡 · 等你确认的事</h1><p class=\"muted\">AI 助手做的改动里，需要你点头的会出现在这里。只有你能同意，AI 助手不能替你同意。</p>\
+         <h2>等你确认</h2>{todo}<h2>最近的记录</h2><table><tr><th>时间</th><th>内容</th><th>结果</th><th></th></tr>{done}</table>\
+         <p class=\"muted\">当前登录身份：{}</p>",
+        esc(&app.user)
     );
-    page("计划审批", &body).into_response()
+    page_with("等你确认的事", &body, "<meta http-equiv=\"refresh\" content=\"10\">").into_response()
 }
 
 async fn show(State(app): State<Arc<App>>, Path((ns, id)): Path<(String, String)>) -> Response {
@@ -185,25 +239,43 @@ async fn show(State(app): State<Arc<App>>, Path((ns, id)): Path<(String, String)
         Err(e) => return fail(e),
     };
     let st = p.status.clone().unwrap_or_default();
-    let mut body = format!("<p><a href=\"/\">← 全部计划</a></p><h1>计划 {}</h1><pre>{}</pre>", esc(&id), esc(&plans::format_plan(&p)));
-    if let Some(r) = &p.spec.reason {
-        body.push_str(&format!("<p>变更原因：{}</p>", esc(r)));
-    }
-    if st.state() == "pending_approval" && p.spec.approval.is_none() {
+    let waiting = st.state() == "pending_approval" && p.spec.approval.is_none();
+    let mut body = format!(
+        "<p><a href=\"/\">← 返回</a></p><h1>{}</h1><div class=\"card{}\"><div class=\"plain\">{}</div></div>",
+        esc(plans::state_plain(st.state())),
+        if waiting { " todo" } else { "" },
+        esc(&plans::plain_summary(&p))
+    );
+    let mut head = "";
+    if waiting {
         let hash = esc(st.hash.as_deref().unwrap_or(""));
         body.push_str(&format!(
             "<form method=\"post\" action=\"/plan/{ns}/{id}/decide\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"hash\" value=\"{hash}\">\
-             <p>批准即表示以 <b>{user}</b> 的身份同意执行上面这一份计划（哈希 {hash}）。</p>\
-             <p>备注：<input type=\"text\" name=\"comment\"></p>\
-             <button name=\"decision\" value=\"approve\">批准</button><button name=\"decision\" value=\"reject\">驳回</button></form>",
+             <p>点“同意”，平台就会按上面说的去做；点“不同意”，什么都不会改。</p>\
+             <p>备注（可以不填，会记在这次的记录里）：<input type=\"text\" name=\"comment\"></p>\
+             <button class=\"yes\" name=\"decision\" value=\"approve\">同意，开始做</button><button name=\"decision\" value=\"reject\">不同意</button></form>",
             ns = esc(&ns),
             id = esc(&id),
             csrf = esc(&app.csrf),
-            user = esc(&app.user),
         ));
+    } else if matches!(st.state(), "draft" | "approved" | "executing" | "rolling_back")
+        || (p.spec.approval.is_some() && st.state() == "pending_approval")
+    {
+        body.push_str("<p class=\"muted\">正在进行，页面每 5 秒自动刷新。做完后回到 AI 助手那里继续就行。</p>");
+        head = "<meta http-equiv=\"refresh\" content=\"5\">";
+    } else if st.state() == "succeeded" {
+        body.push_str("<p>已经做好了。回到 AI 助手那里，它会告诉你怎么打开、怎么试。</p>");
     }
-    page(&format!("计划 {id}"), &body).into_response()
+    body.push_str(&format!(
+        "<details><summary>技术细节（给技术人员看，可以不看）</summary><pre>{}</pre>\
+         <p class=\"muted\">同意即表示以 {} 的身份批准这一份计划（编号 {}，哈希 {}）。</p></details>",
+        esc(&plans::format_plan(&p)),
+        esc(&app.user),
+        esc(&id),
+        esc(st.hash.as_deref().unwrap_or("")),
+    ));
+    page_with(plans::state_plain(st.state()), &body, head).into_response()
 }
 
 #[derive(Deserialize)]

@@ -244,6 +244,122 @@ pub fn format_plan(p: &Plan) -> String {
     o
 }
 
+/// 计划状态的大白话（审批页给不懂技术的人看）
+pub fn state_plain(s: &str) -> &'static str {
+    match s {
+        "draft" => "正在准备",
+        "pending_approval" => "等你确认",
+        "approved" | "executing" => "正在做",
+        "succeeded" => "已经做好",
+        "rejected" => "没有做（没被同意，或准备时发现问题）",
+        "expired" | "superseded" => "已过期，没有做",
+        "failed" | "rolling_back" | "rolled_back" => "没做成，已恢复到原来的样子",
+        "frozen" => "出了问题，需要技术人员处理",
+        _ => "状态未知",
+    }
+}
+
+/// 环境的大白话
+pub fn env_plain(env: &str) -> &'static str {
+    match env {
+        "dev" => "测试版（只给你自己试用，不影响正式用户）",
+        "preview" => "预览版（给少数人提前看）",
+        "prod" => "正式版（真实用户会用到）",
+        _ => "",
+    }
+}
+
+/// 对象的大白话叫法；数据要看描述里是数据库还是缓存
+fn thing_plain(p: &Plan, kind: &str, name: &str) -> &'static str {
+    match kind {
+        "App" => "网站程序",
+        "Route" => "访问网址",
+        "Credential" => "密码",
+        "Policy" => "使用规则",
+        "Data" => {
+            let model = p
+                .spec
+                .desired
+                .iter()
+                .find(|d| d["kind"] == "Data" && d["metadata"]["name"] == name)
+                .and_then(|d| d["spec"]["model"].as_str())
+                .unwrap_or_default();
+            match model {
+                "relational" => "存资料的数据库",
+                "kv" => "让网页更快的缓存",
+                _ => "存资料的地方",
+            }
+        }
+        _ => "配置",
+    }
+}
+
+/// 停机影响的大白话（内核给的是技术说法，按已知的几种换掉，不认识的原样保留）
+fn downtime_plain(d: &str) -> String {
+    d.split('；')
+        .map(|x| match x.trim() {
+            "无" => "没有影响".to_string(),
+            "应用滚动更新，正常情况下无中断" => "更新时网站不会停".to_string(),
+            "被删除的应用停止服务" => "删掉的网站会打不开".to_string(),
+            "数据库可能短暂中断" => "资料库会短暂停一下，网站可能有几秒打不开".to_string(),
+            "被删除的数据对象停止服务，数据保留" => "删掉的资料库停止使用，里面的资料仍然保留".to_string(),
+            "副本下限为 0，服务可能中断" => "网站可能会停一段时间".to_string(),
+            other => other.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+/// 计划的大白话说明：做什么、在哪个版本、对用户有没有影响、出问题怎么办、为什么要人确认。
+/// 审批页放在最上面，MCP 也带给 AI 助手转述给用户
+pub fn plain_summary(p: &Plan) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let st = p.status.clone().unwrap_or_default();
+    let env = st.scope.as_ref().and_then(|s| s.env.clone()).unwrap_or_default();
+    let where_ = env_plain(&env);
+    if st.rollback_of.is_some() {
+        let _ = writeln!(o, "这是一次自动恢复：把上一次没做成的改动撤回到原来的样子。");
+    }
+    if !where_.is_empty() {
+        let _ = writeln!(o, "改的是：{where_}");
+    }
+    let _ = writeln!(o, "这次要做的事：");
+    if st.changes.is_empty() {
+        let _ = writeln!(o, "  · 还在准备，稍后再看");
+    }
+    for c in &st.changes {
+        let op = match c.op.as_str() {
+            "create" => "新建",
+            "update" => "修改",
+            "delete" => "删除",
+            _ => "调整",
+        };
+        let _ = writeln!(o, "  · {op}{}「{}」", thing_plain(p, &c.object.kind, &c.object.name), c.object.name);
+    }
+    if let Some(r) = &p.spec.reason {
+        let _ = writeln!(o, "为什么要改：{r}");
+    }
+    if let Some(i) = &st.impact {
+        let _ = writeln!(o, "对正在使用的人：{}", downtime_plain(&i.downtime));
+        if let Some(n) = &i.notes {
+            let _ = writeln!(o, "⚠ 需要特别注意：{}", n.lines().collect::<Vec<_>>().join("；"));
+        }
+    }
+    let _ = writeln!(o, "如果出了问题：平台会自动恢复到这次改动之前的样子。");
+    if st.state() == "pending_approval" {
+        let why = if env == "prod" {
+            "这是正式版，真实用户会用到，所以要你点头"
+        } else if st.risk.as_ref().is_some_and(|r| r.escalated) {
+            "这次一下子改的东西比较多，所以要你点头"
+        } else {
+            "按你们定的规则，这类改动要你点头"
+        };
+        let _ = writeln!(o, "为什么要你确认：{why}。AI 助手不能替你同意。");
+    }
+    o
+}
+
 fn step_zh(s: &str) -> &'static str {
     match s {
         "pending" => "待执行",
@@ -349,6 +465,41 @@ mod tests {
 
     fn doc(n: &str) -> Value {
         json!({ "kind": "App", "metadata": { "name": n } })
+    }
+
+    #[test]
+    fn plain_summary_has_no_jargon() {
+        let p: Plan = serde_json::from_value(json!({
+            "apiVersion": "fuheng.dev/v0", "kind": "Plan", "metadata": { "name": "plan-a", "namespace": "f-acme" },
+            "spec": { "requestedBy": "x", "desired": [
+                { "kind": "Data", "metadata": { "name": "messages-db" }, "spec": { "model": "relational" } },
+                { "kind": "Data", "metadata": { "name": "cache" }, "spec": { "model": "kv" } } ] },
+            "status": { "status": "pending_approval", "scope": { "tenant": "acme", "env": "prod" },
+                "changes": [
+                    { "object": { "kind": "App", "name": "guestbook" }, "op": "create", "summary": "新建 App guestbook" },
+                    { "object": { "kind": "Data", "name": "messages-db" }, "op": "create", "summary": "" },
+                    { "object": { "kind": "Data", "name": "cache" }, "op": "create", "summary": "" },
+                    { "object": { "kind": "Route", "name": "guestbook" }, "op": "create", "summary": "" } ],
+                "impact": { "objects": [], "downtime": "无" } }
+        }))
+        .unwrap();
+        let s = plain_summary(&p);
+        for w in [
+            "新建网站程序「guestbook」",
+            "存资料的数据库「messages-db」",
+            "缓存「cache」",
+            "访问网址",
+            "正式版",
+            "要你点头",
+            "没有影响",
+            "改的是：正式版",
+        ] {
+            assert!(s.contains(w), "缺少 {w}：\n{s}");
+        }
+        for jargon in ["App", "Data", "Route", "prod", "哈希", "命名空间", "回滚"] {
+            assert!(!s.contains(jargon), "出现术语 {jargon}：\n{s}");
+        }
+        assert_eq!(state_plain("rolled_back"), "没做成，已恢复到原来的样子");
     }
 
     #[test]

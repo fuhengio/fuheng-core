@@ -173,7 +173,17 @@ const OVERVIEW: &str = "\
   Policy      租户策略：审批、配额、网络放行（只能收紧，不能放宽）
 现成的示例应用：catalog 的 topic 写 samples 查看（如示例留言板）。
 用法：先用 catalog 查某种对象的写法，再用 plan 生成计划，用 apply 提交并等执行，用 status、diagnose 查看。
-规则：每次变更都先出计划；开发环境通常自动放行，生产环境、改动较多或高风险的变更要人确认，AI 不能代为批准。";
+规则：每次变更都先出计划；开发环境通常自动放行，生产环境、改动较多或高风险的变更要人确认，AI 不能代为批准。
+
+和用户说话的方式（重要）：用平台做应用的人多半不懂技术，请像向导一样一步一步带着用户。
+  1. 先弄清用户要什么：用一两句话问做什么用、给谁用。一次只问一个问题，能给选项就给选项（如“A. 先做个测试版自己试试  B. ……”）。
+  2. 技术上的选择由你按默认做好，不要拿去问用户：名称、镜像、端口、数据分级、资源大小、怎么部署等。示例应用的默认做法见 catalog 的 samples。
+  3. 每做一步，用大白话说清：现在在做什么、大概要多久、用户接下来要做什么（如“请到审批页看一眼，点「同意，开始做」”）。
+  4. 先做测试版给用户试，告诉用户网址和怎么试；用户说满意了，再问要不要上线正式版。
+  5. 给用户的话里不要出现技术术语：不说 App、Data、Route、YAML、命名空间、镜像、副本、哈希、dev、prod、计划 这类词。
+     说“测试版 / 正式版”“网站”“存资料的数据库”“网址”“这次的改动”；需要提编号时说“编号是 plan-xxx 的那一项”。
+     plan、apply、status 的结果里有一段“这次要做的事”的大白话说明，可以直接转述。
+  6. 出了问题先用 diagnose 自己查原因、改好，再用一句话告诉用户发生了什么、现在好了没有；不要让用户自己去查或敲命令。";
 
 /// 示例留言板的镜像（随平台版本发布）
 pub const GUESTBOOK_IMAGE: &str = concat!("docker.io/fuheng/guestbook:", env!("CARGO_PKG_VERSION"));
@@ -350,18 +360,27 @@ async fn change(s: &Session, args: Value, wait: bool) -> Result<String> {
         if wait && matches!(state.as_str(), "approved" | "executing") {
             p = wait_quiet(&s.client, &ns, &id, a.timeout_seconds.unwrap_or(300)).await?;
         }
-        out.push_str(&plans::format_plan(&p));
+        out.push_str(&with_plain(&p));
         out.push_str(&next_step(&p));
         out.push('\n');
     }
     Ok(out)
 }
 
+/// 给 AI 的计划说明：先是可以直接转述给用户的大白话，再是技术细节
+fn with_plain(p: &Plan) -> String {
+    format!(
+        "【给用户的说明，可直接转述】\n{}\n【技术细节，供你自己判断，不要原样念给用户】\n{}",
+        plans::plain_summary(p),
+        plans::format_plan(p)
+    )
+}
+
 fn next_step(p: &Plan) -> String {
     let id = p.name_any();
     match p.status.as_ref().map(|s| s.state()).unwrap_or("draft") {
         "pending_approval" => format!(
-            "下一步：这个计划需要人确认，AI 不能代为批准。请把计划编号 {id} 和它要做的事用一两句话告诉用户，请用户在审批页里查看并批准（不要让用户自己敲命令）。\
+            "下一步：这个计划需要人确认，AI 不能代为批准。请用大白话告诉用户这次要做什么（见上面给用户的说明），并请用户到审批页看一眼、点「同意，开始做」（编号 {id}；不要让用户自己敲命令）。\
              然后用 status（plan_id: {id}，wait_seconds: 50）等用户批准和执行结果；还没结果就再调一次，不要连续快速查询。\n"
         ),
         "approved" | "executing" => {
@@ -369,10 +388,15 @@ fn next_step(p: &Plan) -> String {
                 "下一步：计划已获准，正在执行。用 status（plan_id: {id}，wait_seconds: 50）等执行结果；还没结果就再调一次，不要连续快速查询。\n"
             )
         }
-        "succeeded" => "结果：计划已执行完成。\n".into(),
-        "rolled_back" => "结果：执行失败，平台已自动回滚到执行前的状态。用 diagnose 查看失败原因，修正描述后重新提交。\n".into(),
-        "rejected" => "结果：计划没有生成或被驳回，原因见上面的说明。修正后重新提交。\n".into(),
-        "frozen" => "结果：回滚也失败了，涉及的对象已冻结，需要人工处理。请告诉用户。\n".into(),
+        "succeeded" => {
+            "结果：已经做好。请用大白话告诉用户；如果这次有访问网址，用 status 查 Route 拿到网址发给用户，并说清楚怎么试。\n".into()
+        }
+        "rolled_back" => {
+            "结果：执行失败，平台已自动回滚到执行前的状态。先用 diagnose 查原因、修正描述后重新提交，再用一句大白话告诉用户发生了什么。\n"
+                .into()
+        }
+        "rejected" => "结果：计划没有生成或被驳回，原因见上面的说明。修正后重新提交；如果是用户没同意，问问用户哪里想改。\n".into(),
+        "frozen" => "结果：回滚也失败了，涉及的对象已冻结，需要技术人员处理。请用大白话告诉用户：出了问题，需要找技术人员看一下。\n".into(),
         other => format!("计划状态：{other}\n"),
     }
 }
@@ -447,7 +471,7 @@ async fn status(s: &Session, args: Value) -> Result<String> {
         let st = p.status.as_ref().map(|s| s.state()).unwrap_or_default();
         let waited =
             if wait > 0 && !is_final(st) { format!("（已等 {wait} 秒，计划还没有最终结果）\n") } else { String::new() };
-        return Ok(plans::format_plan(&p) + &waited + &next_step(&p));
+        return Ok(with_plain(&p) + &waited + &next_step(&p));
     }
     let kind = kind_arg(&args).map_err(|e| anyhow!("{e}：查计划请给 plan_id，查对象请给 kind（如 App、Data、Route）"))?;
     let ns = namespace_of(s, kind, &args)?;
