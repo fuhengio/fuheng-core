@@ -13,8 +13,8 @@ FH=dist/fuheng
 NS=f-acme-shop-dev
 # 每次用不同的域名：内核对申请失败的域名 15 分钟内不重试，上一次运行的失败不影响本次
 RUN=$(date +%s)
-HOST=acme-e2e-$RUN.fuheng-e2e.example
-FAIL_HOST=fail-e2e-$RUN.fuheng-e2e.example
+HOST=acme-e2e-$RUN.fuheng-e2e.com
+FAIL_HOST=fail-e2e-$RUN.fuheng-e2e.com
 PEBBLE_IMAGE=${PEBBLE_IMAGE:-ghcr.io/letsencrypt/pebble:latest}
 CHALL_IMAGE=${CHALL_IMAGE:-ghcr.io/letsencrypt/pebble-challtestsrv:latest}
 WORK=$(mktemp -d)
