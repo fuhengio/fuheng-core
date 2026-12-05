@@ -84,6 +84,7 @@ if [ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" != cgroup2fs ]; then
   fi
 fi
 # 符衡的 k3s 设置写在单独的配置片段里，不改动已有的 /etc/rancher/k3s/config.yaml。
+# 管理员 kubeconfig 只给 root 读：AI 助手以单独的系统用户运行，读到它就能以人的身份批准计划
 # 给系统和平台（k3s 自身）预留资源：业务压满时 k3s、sshd 等不被挤占（H5），按档位取值
 if [ "$TIER" = 微型 ]; then SYS_RES="cpu=100m,memory=256Mi"; KUBE_RES="cpu=200m,memory=512Mi"
 else SYS_RES="cpu=200m,memory=512Mi"; KUBE_RES="cpu=400m,memory=1Gi"; fi
@@ -91,7 +92,7 @@ mkdir -p /etc/rancher/k3s/config.yaml.d
 DROPIN=/etc/rancher/k3s/config.yaml.d/50-fuheng.yaml
 CONF=$(cat <<YAML
 # 由符衡安装脚本生成（档位：$TIER）。不要手工修改，重新运行安装脚本会覆盖
-write-kubeconfig-mode: "644"
+write-kubeconfig-mode: "600"
 disable+: [traefik]
 kubelet-arg+:
   - "system-reserved=$SYS_RES"
@@ -124,6 +125,8 @@ else
   INSTALL_K3S_VERSION="$K3S_VERSION" sh "$WORK/k3s-install.sh" >/dev/null || die "k3s 安装失败：journalctl -u k3s 查看原因"
 fi
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+# 旧版本安装时写成了 644；k3s 只在启动时按配置改权限，这里直接收紧
+chmod 600 "$KUBECONFIG" 2>/dev/null || true
 # 节点注册之前 kubectl wait 会因"找不到资源"立即失败，先等节点出现
 for _ in $(seq 1 90); do k3s kubectl get node -o name 2>/dev/null | grep -q node && break; sleep 2; done
 k3s kubectl wait --for=condition=Ready node --all --timeout=180s >/dev/null || die "k3s 节点没有就绪：journalctl -u k3s 查看原因"
@@ -153,7 +156,7 @@ ELAPSED=$(( $(date +%s) - START ))
 echo
 echo "符衡安装完成，用时 $((ELAPSED / 60)) 分 $((ELAPSED % 60)) 秒。"
 echo
-echo "下一步："
+echo "下一步（以 root 运行，或用 sudo；管理员 kubeconfig 只有 root 能读）："
 echo "  1. 给 AI 助手签发身份：  fuheng agent create harness -t <租户> -o harness.kubeconfig"
 echo "  2. 接入 Claude Code：    claude mcp add fuheng -- fuheng mcp --kubeconfig harness.kubeconfig"
 echo "  3. 打开审批页：          fuheng console   （用浏览器打开终端里显示的一次性登录链接）"

@@ -64,7 +64,7 @@ dist/fuheng get apps
 
 **AI 助手的运行要求。** 审批边界的前提是 AI 助手拿不到人的身份：
 - AI 助手（Claude Code、DeepSeek 的 Harness 等）必须以**单独的系统用户**运行，只能读到 `fuheng agent create` 写出的那份凭据；
-- 它读不到管理员的 kubeconfig（如 `/etc/rancher/k3s/k3s.yaml`、`~/.kube/config`），也看不到运行审批页的终端。
+- 它读不到管理员的 kubeconfig（如 `/etc/rancher/k3s/k3s.yaml`、`~/.kube/config`），也看不到运行审批页的终端。安装脚本把 k3s 的管理员 kubeconfig 设为只有 root 可读（0600），`fuheng` 的管理命令请以 root 或 sudo 运行；不要把它复制到普通用户可读的位置。
 
 否则它可以用人的身份直接批准计划，平台无法区分。
 
