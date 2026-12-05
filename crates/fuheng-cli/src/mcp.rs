@@ -116,7 +116,7 @@ fn tools() -> Value {
         {
             "name": "plan",
             "title": "生成计划（试运行）",
-            "description": "提交对象描述（YAML，可多份，用 --- 分隔），由平台生成变更计划：会改什么、风险、是否需要人确认、能否回滚。只生成计划，不等执行。开发环境的计划通常由策略直接放行并开始执行；需人确认的，请把计划编号告诉用户，由用户在控制台批准。",
+            "description": "提交对象描述（YAML，可多份，用 --- 分隔），由平台生成变更计划：会改什么、风险、是否需要人确认、能否回滚。只生成计划，不等执行。开发环境的计划通常由策略直接放行并开始执行；需人确认的，请把计划编号告诉用户，由用户在审批页批准。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -130,7 +130,7 @@ fn tools() -> Value {
         {
             "name": "apply",
             "title": "提交并等待执行",
-            "description": "与 plan 相同，但计划获准后会等它执行完并返回结果（失败时平台自动回滚）。需人确认的计划不会执行，会返回计划编号，请让用户批准后用 status 查看进展。",
+            "description": "与 plan 相同，但计划获准后会等它执行完并返回结果（失败时平台自动回滚）。需人确认的计划不会执行，会返回计划编号，请让用户在审批页批准，再用 status 带 wait_seconds 等结果。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -144,9 +144,13 @@ fn tools() -> Value {
         {
             "name": "status",
             "title": "查看状态",
-            "description": "查看计划（给 plan_id）或对象（给 kind，可加 name、project、env）的状态。",
+            "description": "两种用法，二选一：查计划给 plan_id（可加 wait_seconds，平台会等到计划有结果、或等待中的计划被人批准并执行完再返回，期间不必反复调用）；\
+                查对象给 kind（App、Data、Route、Credential 等），归属到项目的对象还要给 project 和 env，可加 name 只看一个。",
             "inputSchema": { "type": "object", "properties": {
-                "plan_id": { "type": "string" }, "kind": { "type": "string" }, "name": { "type": "string" },
+                "plan_id": { "type": "string", "description": "计划编号，如 plan-xxxx" },
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 600, "description": "只用于 plan_id：最多等多少秒，计划进入最终结果就提前返回" },
+                "kind": { "type": "string", "description": "对象种类；不给 plan_id 时必填" },
+                "name": { "type": "string", "description": "对象名；省略时列出该环境里这类对象" },
                 "project": scope["project"], "env": scope["env"] } }
         },
         {
@@ -258,15 +262,35 @@ spec: { type: quota, limits: { cpu: \"2\", memory: 4Gi } }"
     访客留言网站：留言存在 PostgreSQL，首页访问次数用缓存计数。
     端口 8080（名称写 http），健康检查路径 /healthz。
     需要依赖一个 PostgreSQL 的 Data 和一个缓存（redis）的 Data；名称随意，应用会按连接串的协议自动认出。
+用户没有特别要求时按下面的默认做，不必逐项去问用户（用户只关心业务，不必问镜像、端口、分级这类技术细节）：
+  项目名用应用名（如 guestbook）；留言属于访客写的内容，两个 Data 的 data_class 写 internal，instance 用默认的 shared。
+  要让用户在浏览器里打开，再加一个 Route（target 指向应用的 http 端口，不写 host，由平台分配域名）。
+  先部署到 dev 让用户试用；用户确认没问题后，把同一套描述只改 env: prod 再提交一次（生产环境要人在审批页批准）。
+  这个镜像就是正式发布的版本，开发和生产都可以用。
 示例：
 apiVersion: fuheng.dev/v0
 kind: App
-metadata: {{ name: guestbook, tenant: acme, project: shop, env: dev }}
+metadata: {{ name: guestbook, tenant: acme, project: guestbook, env: dev }}
 spec:
   source: {{ type: image, image: \"{GUESTBOOK_IMAGE}\" }}
   ports: [ {{ name: http, port: 8080 }} ]
   health: {{ path: /healthz }}
-  dependsOn: [ {{ kind: Data, name: messages-db }}, {{ kind: Data, name: cache }} ]"
+  dependsOn: [ {{ kind: Data, name: messages-db }}, {{ kind: Data, name: cache }} ]
+---
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: {{ name: messages-db, tenant: acme, project: guestbook, env: dev }}
+spec: {{ model: relational, protocol: postgres, data_class: internal }}
+---
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: {{ name: cache, tenant: acme, project: guestbook, env: dev }}
+spec: {{ model: kv, protocol: redis, data_class: internal }}
+---
+apiVersion: fuheng.dev/v0
+kind: Route
+metadata: {{ name: guestbook, tenant: acme, project: guestbook, env: dev }}
+spec: {{ type: http, target: {{ app: guestbook, port: http }}, http: {{ tls: {{ mode: auto }} }} }}"
         ),
         Some(t) => format!("没有关于 {t} 的说明。可查：App、Data、Credential、Route、Policy、samples。\n\n{OVERVIEW}"),
     }
@@ -337,9 +361,14 @@ fn next_step(p: &Plan) -> String {
     let id = p.name_any();
     match p.status.as_ref().map(|s| s.state()).unwrap_or("draft") {
         "pending_approval" => format!(
-            "下一步：这个计划需要人确认，AI 不能代为批准。请把计划编号 {id} 告诉用户，由用户在控制台（fuheng console）或命令行（fuheng plan approve {id}）查看后批准；之后用 status 查看进展。\n"
+            "下一步：这个计划需要人确认，AI 不能代为批准。请把计划编号 {id} 和它要做的事用一两句话告诉用户，请用户在审批页里查看并批准（不要让用户自己敲命令）。\
+             然后用 status（plan_id: {id}，wait_seconds: 50）等用户批准和执行结果；还没结果就再调一次，不要连续快速查询。\n"
         ),
-        "approved" | "executing" => format!("下一步：计划已获准，正在执行。用 status 查看计划 {id} 的进展。\n"),
+        "approved" | "executing" => {
+            format!(
+                "下一步：计划已获准，正在执行。用 status（plan_id: {id}，wait_seconds: 50）等执行结果；还没结果就再调一次，不要连续快速查询。\n"
+            )
+        }
         "succeeded" => "结果：计划已执行完成。\n".into(),
         "rolled_back" => "结果：执行失败，平台已自动回滚到执行前的状态。用 diagnose 查看失败原因，修正描述后重新提交。\n".into(),
         "rejected" => "结果：计划没有生成或被驳回，原因见上面的说明。修正后重新提交。\n".into(),
@@ -377,19 +406,65 @@ fn namespace_of(s: &Session, kind: &KindInfo, args: &Value) -> Result<String> {
     })
 }
 
+/// status 等计划结果的上限（秒）
+const MAX_WAIT_SECONDS: u64 = 600;
+
+/// 对象还不存在时，找一个尚未结束、描述里有它的计划
+fn pending_creation(plans: &[Plan], kind: &str, name: &str, project: Option<&str>, env: Option<&str>) -> Option<String> {
+    plans.iter().find_map(|p| {
+        let st = p.status.as_ref().map(|s| s.state()).unwrap_or("draft");
+        if is_final(st) {
+            return None;
+        }
+        let hit = p.spec.desired.iter().any(|d| {
+            let m = &d["metadata"];
+            d["kind"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(kind))
+                && m["name"] == name
+                && project.is_none_or(|v| m["project"].as_str().is_none_or(|x| x == v))
+                && env.is_none_or(|v| m["env"].as_str().is_none_or(|x| x == v))
+        });
+        hit.then(|| {
+            let id = p.name_any();
+            let doing = if st == "pending_approval" { "等人在审批页批准后创建" } else { "正在创建" };
+            format!("{kind} {name} 还不存在：由计划 {id} {doing}。\n{}", next_step(p))
+        })
+    })
+}
+
 async fn status(s: &Session, args: Value) -> Result<String> {
+    let plan_api = Api::<Plan>::namespaced(s.client.clone(), &tenant_namespace(&s.tenant));
     if let Some(id) = args["plan_id"].as_str() {
-        let p = Api::<Plan>::namespaced(s.client.clone(), &tenant_namespace(&s.tenant))
-            .get(id)
-            .await
-            .map_err(|_| anyhow!("本租户没有计划 {id}"))?;
-        return Ok(plans::format_plan(&p) + &next_step(&p));
+        let wait = args["wait_seconds"].as_u64().unwrap_or(0).min(MAX_WAIT_SECONDS);
+        let start = std::time::Instant::now();
+        let p = loop {
+            let p = plan_api.get(id).await.map_err(|_| anyhow!("本租户没有计划 {id}"))?;
+            let st = p.status.as_ref().map(|s| s.state().to_string()).unwrap_or_default();
+            if is_final(&st) || start.elapsed() >= Duration::from_secs(wait) {
+                break p;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        let st = p.status.as_ref().map(|s| s.state()).unwrap_or_default();
+        let waited =
+            if wait > 0 && !is_final(st) { format!("（已等 {wait} 秒，计划还没有最终结果）\n") } else { String::new() };
+        return Ok(plans::format_plan(&p) + &waited + &next_step(&p));
     }
-    let kind = kind_arg(&args)?;
+    let kind = kind_arg(&args).map_err(|e| anyhow!("{e}：查计划请给 plan_id，查对象请给 kind（如 App、Data、Route）"))?;
     let ns = namespace_of(s, kind, &args)?;
     let api: Api<DynamicObject> = Api::namespaced_with(s.client.clone(), &ns, &api_resource(kind));
     let items = match args["name"].as_str() {
-        Some(n) => vec![api.get(n).await.map_err(|_| anyhow!("{} {n} 不存在（命名空间 {ns}）", kind.kind))?],
+        Some(n) => match api.get_opt(n).await {
+            Ok(Some(o)) => vec![o],
+            res => {
+                // 还没建出来时，看是不是有进行中的计划会创建它
+                let open = plan_api.list(&ListParams::default()).await.map(|l| l.items).unwrap_or_default();
+                if let Some(msg) = pending_creation(&open, kind.kind, n, args["project"].as_str(), args["env"].as_str()) {
+                    return Ok(msg);
+                }
+                res?;
+                bail!("{} {n} 不存在（命名空间 {ns}）", kind.kind)
+            }
+        },
         None => api.list(&ListParams::default()).await?.items,
     };
     if items.is_empty() {
@@ -622,6 +697,36 @@ mod tests {
         assert!(catalog(Some("data")).contains("data_class"));
         assert!(catalog(Some("xyz")).contains("没有关于"));
         assert!(catalog(Some("samples")).contains(GUESTBOOK_IMAGE));
+        assert!(catalog(Some("samples")).contains("env: prod"), "示例要说明先 dev 后 prod");
+    }
+
+    fn plan_with(state: &str) -> Plan {
+        serde_json::from_value(json!({
+            "apiVersion": "fuheng.dev/v0", "kind": "Plan", "metadata": { "name": "plan-a", "namespace": "f-acme" },
+            "spec": { "requestedBy": "x", "desired": [
+                { "kind": "App", "metadata": { "name": "guestbook", "tenant": "acme", "project": "gb", "env": "dev" } } ] },
+            "status": { "status": state }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn next_step_points_to_approval_page() {
+        let s = next_step(&plan_with("pending_approval"));
+        assert!(s.contains("审批页") && s.contains("wait_seconds"), "{s}");
+        assert!(!s.contains("fuheng plan approve"), "不教用户敲命令：{s}");
+    }
+
+    #[test]
+    fn object_created_by_open_plan() {
+        let open = [plan_with("executing")];
+        let m = pending_creation(&open, "App", "guestbook", Some("gb"), Some("dev")).unwrap();
+        assert!(m.contains("plan-a") && m.contains("正在创建"), "{m}");
+        assert!(pending_creation(&open, "App", "guestbook", Some("gb"), Some("prod")).is_none());
+        assert!(pending_creation(&open, "Data", "guestbook", None, None).is_none());
+        assert!(pending_creation(&[plan_with("succeeded")], "App", "guestbook", None, None).is_none());
+        let w = pending_creation(&[plan_with("pending_approval")], "App", "guestbook", None, None).unwrap();
+        assert!(w.contains("审批页"), "{w}");
     }
 
     #[test]
