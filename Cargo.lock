@@ -821,14 +821,18 @@ name = "fuheng-kernel"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
+ "bytes",
  "fuheng-api",
  "fuheng-proto",
  "futures",
+ "hyper-rustls",
+ "hyper-util",
  "instant-acme",
  "k8s-openapi",
  "kube",
  "rand 0.9.5",
  "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -839,6 +843,7 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+ "webpki-root-certs",
  "x509-parser",
 ]
 

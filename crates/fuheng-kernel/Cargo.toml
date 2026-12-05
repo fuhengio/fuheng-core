@@ -21,6 +21,12 @@ rand.workspace = true
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 rcgen = { version = "0.14", features = ["x509-parser"] }
 x509-parser = "0.18"
+# 访问证书机构：公共根证书（Mozilla 列表）编进内核，内核镜像里没有系统根证书
+webpki-root-certs = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+bytes = "1"
 time = "0.3"
 serde.workspace = true
 serde_json.workspace = true

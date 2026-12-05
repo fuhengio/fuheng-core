@@ -183,12 +183,7 @@ spec:
             - name: provider-token
               mountPath: /var/run/secrets/fuheng/provider
               readOnly: true
-            # 根文件系统只读；ACME 客户端要从文件读取证书机构根证书（使用自建证书机构时）
-            - name: tmp
-              mountPath: /tmp
       volumes:
-        - name: tmp
-          emptyDir: { medium: Memory, sizeLimit: 1Mi }
         # 调用能力包时出示的令牌：受众限定为能力包，能力包拿到它也不能冒充内核访问 K8s API
         - name: provider-token
           projected:

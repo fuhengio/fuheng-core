@@ -54,4 +54,4 @@ M1 未做的恢复类与调整类动作：`recover.failover`（数据库主备�
 - 模拟一小时内已补过 6 次，再改少时不补、保持 1，状态说明转人工，有 `RecoverRefused` 告警事件；清掉记录后恢复补回；
 - 应用 `stuck` 的页面放在 Pod 级的 `/dev/shm` 里，测试时删掉并阻止重建，容器重启修不好；内核在未就绪 20 秒后换掉这个 Pod，应用恢复，有记录和事件，事后核对通过。
 
-ACME 用 Pebble（Let's Encrypt 提供的测试用证书机构）在本机验收：`bash scripts/e2e-acme-pebble.sh`（要从 ghcr.io 拉取 Pebble 的镜像，所以不在 `e2e-all.sh` 里）。覆盖：公网域名经 HTTP-01 拿到证书（本机约 10 秒）、用证书机构的根证书校验通过、令牌用完即删；内网域名仍由平台根证书签发；申请失败时用平台证书顶上并写明重试时间。真实的 Let's Encrypt 签发需要公网域名和云服务器，与云上实测一并进行。
+ACME 用 Pebble（Let's Encrypt 提供的测试用证书机构）在本机验收：`bash scripts/e2e-acme-pebble.sh`（要从 ghcr.io 拉取 Pebble 的镜像，所以不在 `e2e-all.sh` 里）。覆盖：公网域名经 HTTP-01 拿到证书（本机约 10 秒）、用证书机构的根证书校验通过、令牌用完即删；内网域名仍由平台根证书签发；申请失败时用平台证书顶上并写明重试时间。真实的 Let's Encrypt 签发已在云服务器上验证（2026-12-05，阿里云香港，`fuheng install --acme-directory letsencrypt`）：注册账户到取得证书约 17 秒，证书由 Let's Encrypt 签发，用操作系统自带的根证书校验通过，HTTP 308 重定向到 HTTPS。验证中发现并修正：内核镜像里没有系统根证书，连不上公共证书机构（Pebble 用的是自带根证书，本机验收没有暴露这个问题），改为把 Mozilla 的公共根证书列表编进内核。

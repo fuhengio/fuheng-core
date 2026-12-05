@@ -88,7 +88,16 @@ fn clear_failure(host: &str) {
 pub struct AcmeError(String);
 
 fn err(what: &str) -> impl FnOnce(instant_acme::Error) -> AcmeError + '_ {
-    move |e| AcmeError(format!("{what}：{e}"))
+    move |e| {
+        // 连同底层原因一起写出（如"client error (Connect)"背后的 TLS 或网络错误）
+        let mut msg = format!("{what}：{e}");
+        let mut src = std::error::Error::source(&e);
+        while let Some(s) = src {
+            msg.push_str(&format!("：{s}"));
+            src = s.source();
+        }
+        AcmeError(msg)
+    }
 }
 
 impl From<kube::Error> for AcmeError {
@@ -104,15 +113,37 @@ pub async fn config(client: &Client) -> Result<Option<AcmeConfig>, Error> {
 }
 
 async fn builder(cfg: &AcmeConfig) -> Result<instant_acme::AccountBuilder, AcmeError> {
-    match &cfg.ca_cert {
-        None => Account::builder().map_err(err("创建 ACME 客户端失败")),
-        Some(pem) => {
-            // instant-acme 只接受文件路径
-            let path = std::env::temp_dir().join("fuheng-acme-root.pem");
-            std::fs::write(&path, pem).map_err(|e| AcmeError(format!("写入证书机构根证书失败：{e}")))?;
-            Account::builder_with_root(&path).map_err(err("证书机构根证书无效"))
+    Ok(Account::builder_with_http(Box::new(http_client(cfg.ca_cert.as_deref())?)))
+}
+
+/// 访问证书机构的 HTTPS 客户端。内核镜像里没有系统根证书，信任编进内核的公共根证书（Mozilla 列表），
+/// 另加配置里的证书机构根证书（测试用的证书机构）。
+/// instant-acme 自带的 builder_with_root 只取文件里的第一张证书，不能用来装整个列表
+fn http_client(
+    extra: Option<&str>,
+) -> Result<hyper_util::client::legacy::Client<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>, instant_acme::BodyWrapper<bytes::Bytes>>, AcmeError>
+{
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    if let Some(pem) = extra {
+        let certs: Vec<CertificateDer> = CertificateDer::pem_slice_iter(pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .map_err(|e| AcmeError(format!("证书机构根证书无效：{e}")))?;
+        if certs.is_empty() {
+            return Err(AcmeError("证书机构根证书无效：没有找到证书".into()));
+        }
+        for c in certs {
+            roots.add(c).map_err(|e| AcmeError(format!("证书机构根证书无效：{e}")))?;
         }
     }
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| AcmeError(format!("TLS 配置失败：{e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let https = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(tls).https_only().enable_http1().enable_http2().build();
+    Ok(hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(https))
 }
 
 /// 取回已注册的账户；没有、换了证书机构或 fresh 为 true（证书机构那边已没有这个账户）时注册新账户，凭据存进 Secret
@@ -250,6 +281,14 @@ mod tests {
         for h in ["web.acme.fuheng.local", "localhost", "x.internal", "10.0.0.1", "app.test", "intranet", "a.example"] {
             assert!(!eligible(h), "{h}");
         }
+    }
+
+    #[test]
+    fn http_client_trusts_public_roots_and_extra_ca() {
+        assert!(http_client(None).is_ok());
+        let (ca, _) = crate::ca::new_ca(0).unwrap();
+        assert!(http_client(Some(&ca)).is_ok());
+        assert!(http_client(Some("不是证书")).is_err());
     }
 
     #[test]
