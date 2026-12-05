@@ -35,7 +35,8 @@ import re, statistics, sys
 rows = [l.rstrip("\n").split("|") for l in open(sys.argv[1], encoding="utf-8") if "|" in l]
 p99 = lambda s: float(re.search(r"P99 ([\d.]+)", s).group(1))
 fails = lambda s: int(re.search(r"失败 (\d+)", s).group(1))
-incs = [(p99(s) - p99(b)) / p99(b) * 100 for b, s in rows]
+# 耗时只精确到 0.1 ms，增幅按 0.1% 取整再比较，避免浮点误差（如 3.8→5.7 ms 算出 50.000000000000014%）
+incs = [round((p99(s) - p99(b)) / p99(b) * 100, 1) for b, s in rows]
 failed = sum(fails(b) + fails(s) for b, s in rows)
 med = statistics.median(incs)
 ok = med <= 50 and failed == 0
