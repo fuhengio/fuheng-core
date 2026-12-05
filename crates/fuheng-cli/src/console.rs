@@ -88,7 +88,10 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
     }
     let signed_in = session_of(headers).is_some_and(|s| app.sessions.lock().unwrap().contains(&s));
     if !signed_in {
-        return (StatusCode::UNAUTHORIZED, page("需要登录", "<p>请用启动审批页时终端里显示的登录链接打开。链接只能用一次；已经用过的话，请重新运行 fuheng console。</p>"))
+        return (
+            StatusCode::UNAUTHORIZED,
+            page("需要登录", "<p>请用启动审批页时终端里显示的登录链接打开。链接只能用一次；已经用过的话，请重新运行 fuheng console。</p>"),
+        )
             .into_response();
     }
     if req.method() == axum::http::Method::POST && !origin_ok(headers, app.port) {

@@ -13,7 +13,7 @@ M1 里程碑评审（M-04）指出两处缺口：入口的证书只能由平台�
 
 做法：
 
-- **配置**：`fuheng install --acme-directory letsencrypt --acme-email ops@example.com`（或 `letsencrypt-staging`、任意 ACME 目录地址；`off` 关闭）。设置存在 `fuheng-system/fuheng-config` 里，重新安装时不给这几个参数就沿用原来的。使用自建证书机构时用 `--acme-ca-file` 给出它的根证书。单机安装脚本对应 `--acme`、`--acme-email`。
+- **配置**：`fuheng install --acme-directory letsencrypt --acme-email ops@your-company.example`（或 `letsencrypt-staging`、任意 ACME 目录地址；`off` 关闭）。设置存在 `fuheng-system/fuheng-config` 里，重新安装时不给这几个参数就沿用原来的。使用自建证书机构时用 `--acme-ca-file` 给出它的根证书。单机安装脚本对应 `--acme`、`--acme-email`。
 - **验证**：内核向证书机构下单，把验证令牌写进 `fuheng-system/fuheng-acme-challenges`；入口网关监听这张表，在 80 端口应答 `/.well-known/acme-challenge/<令牌>`（这类请求不重定向到 HTTPS）。验证完成后令牌即删除。
 - **账号**：首次申请时注册，密钥存在 `fuheng-system/fuheng-acme-account`（Secret），换证书机构地址、或证书机构那边已没有这个账户（被停用、测试用证书机构重启）时重新注册。
 - **续期**：沿用平台证书的规则，到期前 30 天重新申请；证书的签发方记在 Secret 的 `fuheng.dev/tls-issuer` 注解里，配置改变（开启或关闭 ACME）后下一次协调即换成对应来源的证书。

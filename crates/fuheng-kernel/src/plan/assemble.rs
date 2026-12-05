@@ -145,12 +145,7 @@ fn tag_version(image: &str) -> Vec<u64> {
     if tag.contains('/') {
         return Vec::new();
     }
-    tag.split(|c: char| !c.is_ascii_digit() && c != '.')
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .map_while(|p| p.parse::<u64>().ok())
-        .collect()
+    tag.split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or("").split('.').map_while(|p| p.parse::<u64>().ok()).collect()
 }
 
 fn lower(a: &[u64], b: &[u64]) -> bool {
@@ -172,9 +167,7 @@ fn warnings(kind: &str, prev: &Value, new: &Value) -> Vec<String> {
             if min == Some(0) && new.pointer("/scaleToZero").is_none_or(|z| z == &Value::Bool(false)) {
                 w.push("副本下限为 0 且没有开启缩容到零：应用可能被缩到 0 个副本，服务将中断".into());
             }
-            if prev.get("source").and_then(|x| x.get("command")) != new.get("source").and_then(|x| x.get("command"))
-                && !prev.is_null()
-            {
+            if prev.get("source").and_then(|x| x.get("command")) != new.get("source").and_then(|x| x.get("command")) && !prev.is_null() {
                 w.push("启动命令变了：平台看不懂命令内容，请核对新命令不会破坏数据".into());
             }
             if prev.get("init") != new.get("init") && new.get("init").is_some() {
@@ -247,7 +240,10 @@ fn summary(i: &Item) -> String {
             let detail = if d.is_empty() {
                 "元数据".into()
             } else {
-                d.iter().map(|(p, a, b)| format!("{p} 由 {} 改为 {}", show_value(a.as_ref()), show_value(b.as_ref()))).collect::<Vec<_>>().join("；")
+                d.iter()
+                    .map(|(p, a, b)| format!("{p} 由 {} 改为 {}", show_value(a.as_ref()), show_value(b.as_ref())))
+                    .collect::<Vec<_>>()
+                    .join("；")
             };
             let mut s = format!("修改 {} {}：{detail}", i.kind, i.name);
             let w = warnings(&i.kind, &prev, &new);
@@ -360,7 +356,13 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
         }
         let sm = summary(i);
         if let Some((_, w)) = sm.split_once("⚠") {
-            attention.push(format!("{}（{} {} {}）：⚠{w}", steps.last().map(|s: &Step| s.id.clone()).unwrap_or_default(), op_zh(i.op), i.kind, i.name));
+            attention.push(format!(
+                "{}（{} {} {}）：⚠{w}",
+                steps.last().map(|s: &Step| s.id.clone()).unwrap_or_default(),
+                op_zh(i.op),
+                i.kind,
+                i.name
+            ));
         }
         changes.push(Change { object: i.object_ref(), op: i.op.into(), summary: sm });
         if i.kind == "App" && i.spec().pointer("/replicas/min").and_then(Value::as_i64) == Some(0) {
@@ -482,7 +484,8 @@ fn moves_data(i: &Item) -> bool {
     }
     let new = i.spec();
     // 实际落点：写了 instance: dedicated 或指定了引擎即独占实例，否则在共用实例里
-    let dedicated = |s: &Value| s.get("instance").and_then(Value::as_str) == Some("dedicated") || s.get("engine").is_some_and(|e| !e.is_null());
+    let dedicated =
+        |s: &Value| s.get("instance").and_then(Value::as_str) == Some("dedicated") || s.get("engine").is_some_and(|e| !e.is_null());
     dedicated(&prev) != dedicated(&new) || prev.get("protocol") != new.get("protocol") || prev.get("model") != new.get("model")
 }
 
@@ -604,7 +607,7 @@ mod tests {
         assert!(st.message.unwrap_or_default().contains("不会迁移"));
         // 没写 instance 与写 shared 落点相同，不算换实例
         let st = assemble(&inp, &[item("Data", "update", Some(d(None)), Some(d(Some("shared"))))]);
-        assert_ne!(st.message.unwrap_or_default().contains("不会迁移"), true);
+        assert!(!st.message.unwrap_or_default().contains("不会迁移"));
     }
 
     #[test]

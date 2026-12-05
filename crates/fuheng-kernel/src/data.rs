@@ -12,9 +12,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use fuheng_api::{
     Credential, Data, DataStatus, KERNEL_MANAGER, Phase,
     data::{Endpoint, OperationRef},
-    plan::FROZEN_ANNOTATION,
     keystore::{KEYSTORE_LABEL, credential_secret, data_secret, secret_ref},
     labels,
+    plan::FROZEN_ANNOTATION,
 };
 use fuheng_proto::v0::{self as pb, health_response::Status as HStatus, operation::State};
 use k8s_openapi::api::core::v1::Secret;
@@ -232,21 +232,21 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
         return Ok(Action::await_change());
     };
     // 新建的对象：先看有没有同名的已释放实例可以接回
-    if cur.instance_id.is_none() {
-        if let Some(r) = adoptable(&ctx, &data).await? {
-            let st = DataStatus {
-                phase: Phase::Progressing,
-                message: Some(format!("接回此前释放、保留了数据的实例 {}", r.instance)),
-                instance_id: Some(r.instance.clone()),
-                provider: Some(r.provider.clone()),
-                observed_generation: generation,
-                ..Default::default()
-            };
-            write(st).await?;
-            let ns = data.namespace().unwrap_or_default();
-            patch_ns_annotation(&ctx, &ns, &format!("{RELEASED_PREFIX}{}", data.name_any()), serde_json::Value::Null).await?;
-            return Ok(Action::requeue(Duration::from_millis(500)));
-        }
+    if cur.instance_id.is_none()
+        && let Some(r) = adoptable(&ctx, &data).await?
+    {
+        let st = DataStatus {
+            phase: Phase::Progressing,
+            message: Some(format!("接回此前释放、保留了数据的实例 {}", r.instance)),
+            instance_id: Some(r.instance.clone()),
+            provider: Some(r.provider.clone()),
+            observed_generation: generation,
+            ..Default::default()
+        };
+        write(st).await?;
+        let ns = data.namespace().unwrap_or_default();
+        patch_ns_annotation(&ctx, &ns, &format!("{RELEASED_PREFIX}{}", data.name_any()), serde_json::Value::Null).await?;
+        return Ok(Action::requeue(Duration::from_millis(500)));
     }
     if let Err(msg) = check_supported(&data) {
         write(DataStatus { phase: Phase::Unsupported, message: Some(msg), ..base }).await?;
@@ -564,10 +564,12 @@ mod tests {
 
     #[test]
     fn rollback_never_discards_adopted_instance() {
-        let mut d = data("model: relational
+        let mut d = data(
+            "model: relational
 protocol: postgres
 data_class: internal
-");
+",
+        );
         d.metadata.uid = Some("u1".into());
         // 没有丢弃标记：一律保留
         assert!(!discards_data(&d, "d-u1"));

@@ -10,10 +10,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use fuheng_api::naming::{project_namespace, tenant_namespace};
 use fuheng_proto::v0::{
     self as pb, error::Code, health_response::Status as HStatus, operation::State, provider_lifecycle_server::ProviderLifecycleServer,
 };
-use fuheng_api::naming::{project_namespace, tenant_namespace};
 use kube::Client;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};

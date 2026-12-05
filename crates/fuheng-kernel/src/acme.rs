@@ -68,7 +68,9 @@ fn failures() -> &'static Mutex<HashMap<String, (i64, String)>> {
 /// 最近一次失败还在等待期内：返回失败原因
 pub fn backing_off(host: &str, now: i64) -> Option<String> {
     let f = failures().lock().ok()?;
-    f.get(host).filter(|(t, _)| now - t < RETRY_AFTER_SECS).map(|(t, m)| format!("{m}（{} 分钟后重试）", (RETRY_AFTER_SECS - (now - t)) / 60 + 1))
+    f.get(host)
+        .filter(|(t, _)| now - t < RETRY_AFTER_SECS)
+        .map(|(t, m)| format!("{m}（{} 分钟后重试）", (RETRY_AFTER_SECS - (now - t)) / 60 + 1))
 }
 
 fn record_failure(host: &str, now: i64, msg: &str) {
@@ -121,8 +123,13 @@ async fn builder(cfg: &AcmeConfig) -> Result<instant_acme::AccountBuilder, AcmeE
 /// instant-acme 自带的 builder_with_root 只取文件里的第一张证书，不能用来装整个列表
 fn http_client(
     extra: Option<&str>,
-) -> Result<hyper_util::client::legacy::Client<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>, instant_acme::BodyWrapper<bytes::Bytes>>, AcmeError>
-{
+) -> Result<
+    hyper_util::client::legacy::Client<
+        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+        instant_acme::BodyWrapper<bytes::Bytes>,
+    >,
+    AcmeError,
+> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
@@ -294,8 +301,9 @@ mod tests {
     #[test]
     fn config_needs_directory() {
         assert_eq!(AcmeConfig::from_data(&BTreeMap::from([("baseDomain".into(), "x".into())])), None);
-        let c = AcmeConfig::from_data(&BTreeMap::from([("acmeDirectory".into(), "https://acme/dir".into()), ("acmeEmail".into(), " ".into())]))
-            .unwrap();
+        let c =
+            AcmeConfig::from_data(&BTreeMap::from([("acmeDirectory".into(), "https://acme/dir".into()), ("acmeEmail".into(), " ".into())]))
+                .unwrap();
         assert_eq!(c.email, None);
     }
 

@@ -5,7 +5,7 @@
 # 符衡单机一条命令安装（微型档 2 核 4GB 起，Ubuntu 22.04 / 24.04 / 26.04）。
 #
 #   sudo bash install.sh --bundle fuheng-<版本>-linux-amd64.tar.gz [--base-domain apps.example.com]
-#                        [--acme letsencrypt --acme-email ops@example.com]
+#                        [--acme letsencrypt --acme-email ops@your-company.example]
 #
 # --acme 给了之后，公网域名（基础域名下的子域名和自有域名）的证书自动向 Let's Encrypt 申请
 # （HTTP-01 验证，域名要先解析到本机、80 端口能从公网访问）；内网域名仍由平台根证书签发。

@@ -23,8 +23,8 @@ use fuheng_api::{
 use k8s_openapi::{
     api::{
         core::v1::{LimitRange, LimitRangeItem, LimitRangeSpec, Namespace, ResourceQuota, ResourceQuotaSpec},
-        rbac::v1::{RoleBinding, RoleRef, Subject},
         networking::v1::{NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort, NetworkPolicySpec},
+        rbac::v1::{RoleBinding, RoleRef, Subject},
     },
     apimachinery::pkg::{
         api::resource::Quantity,
@@ -316,7 +316,11 @@ async fn logs_access(client: &Client, ns: &str, tenant: &str) -> Result<(), Erro
                 labels: Some(BTreeMap::from([(labels::MANAGED_BY.into(), KERNEL_MANAGER.into())])),
                 ..Default::default()
             },
-            role_ref: RoleRef { api_group: Some("rbac.authorization.k8s.io".into()), kind: "ClusterRole".into(), name: AGENT_LOGS_ROLE.into() },
+            role_ref: RoleRef {
+                api_group: Some("rbac.authorization.k8s.io".into()),
+                kind: "ClusterRole".into(),
+                name: AGENT_LOGS_ROLE.into(),
+            },
             subjects: Some(vec![Subject {
                 kind: "Group".into(),
                 name: format!("system:serviceaccounts:{}", tenant_namespace(tenant)),

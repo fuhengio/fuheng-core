@@ -259,16 +259,14 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
                 {
                     unsupported.push(format!("{}：{m}", t.display()));
                 }
-                if let Some(host) = dry["spec"]["http"]["host"].as_str() {
-                    if let Some(m) = crate::route::host_conflict(ctx, &tenant, &t.namespace, &t.name, host).await? {
-                        invalid.push(format!("{}：{m}", t.display()));
-                    }
+                if let Some(host) = dry["spec"]["http"]["host"].as_str()
+                    && let Some(m) = crate::route::host_conflict(ctx, &tenant, &t.namespace, &t.name, host).await?
+                {
+                    invalid.push(format!("{}：{m}", t.display()));
                 }
             }
-            "Agent" => {
-                if dry["spec"]["type"] == "operations" {
-                    invalid.push(format!("{}：operations 类型的 Agent 只能在平台作用域声明，不能出现在租户里（R8）", t.display()));
-                }
+            "Agent" if dry["spec"]["type"] == "operations" => {
+                invalid.push(format!("{}：operations 类型的 Agent 只能在平台作用域声明，不能出现在租户里（R8）", t.display()));
             }
             _ => {}
         }
@@ -289,11 +287,8 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
         if unchanged {
             continue;
         }
-        let reaches = if t.kind.kind == "Credential" && previous.is_some() {
-            credential_users(client, &tenant, &t.name).await?
-        } else {
-            Vec::new()
-        };
+        let reaches =
+            if t.kind.kind == "Credential" && previous.is_some() { credential_users(client, &tenant, &t.name).await? } else { Vec::new() };
         items.push(Item {
             kind: t.kind.kind.into(),
             name: t.name.clone(),
@@ -753,7 +748,8 @@ async fn start(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Err
         let resolved = kind_of(&pre.object.kind).and_then(|k| ns_for(&st, k, pre.object.project.as_deref()).map(|ns| (k, ns)));
         let Some((kind, ns)) = resolved else {
             st.status = Some("superseded".into());
-            st.message = Some(format!("无法核对前提 {} {}（类型或命名空间无法解析），计划作废，请重新提交", pre.object.kind, pre.object.name));
+            st.message =
+                Some(format!("无法核对前提 {} {}（类型或命名空间无法解析），计划作废，请重新提交", pre.object.kind, pre.object.name));
             save(ctx, plan, st).await?;
             return Ok(Action::await_change());
         };

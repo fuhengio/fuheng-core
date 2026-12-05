@@ -13,8 +13,8 @@ FH=dist/fuheng
 NS=f-acme-shop-dev
 # 每次用不同的域名：内核对申请失败的域名 15 分钟内不重试，上一次运行的失败不影响本次
 RUN=$(date +%s)
-HOST=acme-e2e-$RUN.fuheng-e2e.com
-FAIL_HOST=fail-e2e-$RUN.fuheng-e2e.com
+HOST=acme-e2e-$RUN.fuheng-e2e.example
+FAIL_HOST=fail-e2e-$RUN.fuheng-e2e.example
 PEBBLE_IMAGE=${PEBBLE_IMAGE:-ghcr.io/letsencrypt/pebble:latest}
 CHALL_IMAGE=${CHALL_IMAGE:-ghcr.io/letsencrypt/pebble-challtestsrv:latest}
 WORK=$(mktemp -d)
@@ -103,7 +103,7 @@ kubectl -n acme-test rollout status deploy/challtestsrv deploy/pebble --timeout=
 check "Pebble 与测试 DNS 就绪" "kubectl -n acme-test rollout status deploy/pebble --timeout=5s >/dev/null 2>&1 && kubectl -n acme-test rollout status deploy/challtestsrv --timeout=5s >/dev/null 2>&1"
 
 step "2. 配置 ACME，提交带自有域名的入口"
-$FH install --acme-directory https://pebble.acme-test.svc:14000/dir --acme-email e2e@fuheng-e2e.com --acme-ca-file "$WORK/ca.pem" | grep -E 'ACME|证书' | sed 's/^/    /'
+$FH install --acme-directory https://pebble.acme-test.svc:14000/dir --acme-email e2e@fuheng-e2e.example --acme-ca-file "$WORK/ca.pem" | grep -E 'ACME|证书' | sed 's/^/    /'
 check "fuheng-config 里记下 ACME 目录与根证书" \
   "[ \"\$(jp fuheng-system cm fuheng-config '{.data.acmeDirectory}')\" = https://pebble.acme-test.svc:14000/dir ] && jp fuheng-system cm fuheng-config '{.data.acmeCaCert}' | grep -q 'BEGIN CERTIFICATE'"
 cat >"$WORK/site.yaml" <<EOF

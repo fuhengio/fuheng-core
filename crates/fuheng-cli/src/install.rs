@@ -331,7 +331,8 @@ mod tests {
     #[test]
     fn acme_settings_kept_unless_changed() {
         let none = AcmeArgs::default();
-        let had = BTreeMap::from([("acmeDirectory".to_string(), "https://x/dir".to_string()), ("acmeEmail".to_string(), "a@b".to_string())]);
+        let had =
+            BTreeMap::from([("acmeDirectory".to_string(), "https://x/dir".to_string()), ("acmeEmail".to_string(), "a@b".to_string())]);
         assert_eq!(acme_settings(&none, &had), had, "重装不带参数时沿用");
         let off = AcmeArgs { directory: Some("off".into()), ..Default::default() };
         assert!(acme_settings(&off, &had).is_empty());

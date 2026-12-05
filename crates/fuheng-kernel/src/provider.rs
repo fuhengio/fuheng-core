@@ -38,7 +38,8 @@ type Attach = fn(Request<()>) -> Result<Request<()>, Status>;
 pub type Lifecycle = ProviderLifecycleClient<InterceptedService<Channel, Attach>>;
 
 fn attach_token(mut r: Request<()>) -> Result<Request<()>, Status> {
-    let token = std::fs::read_to_string(PROVIDER_TOKEN).map_err(|e| Status::unauthenticated(format!("读不到调用能力包用的令牌 {PROVIDER_TOKEN}：{e}")))?;
+    let token = std::fs::read_to_string(PROVIDER_TOKEN)
+        .map_err(|e| Status::unauthenticated(format!("读不到调用能力包用的令牌 {PROVIDER_TOKEN}：{e}")))?;
     let value = format!("Bearer {}", token.trim()).parse().map_err(|_| Status::unauthenticated("调用能力包用的令牌格式不对"))?;
     r.metadata_mut().insert("authorization", value);
     Ok(r)

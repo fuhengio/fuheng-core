@@ -105,8 +105,11 @@ async fn handle(state: Arc<State>, mut req: Request<Incoming>, https: bool, peer
                 r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
                 r
             }
-            None => text(StatusCode::NOT_FOUND, "没有这个验证令牌
-"),
+            None => text(
+                StatusCode::NOT_FOUND,
+                "没有这个验证令牌
+",
+            ),
         });
     }
     let host = req

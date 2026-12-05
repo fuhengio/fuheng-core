@@ -227,7 +227,14 @@ async fn refuse(client: &Client, app: &App, class: &str, why: String) -> String 
 }
 
 /// recover.restart：重启一个卡住的副本。返回需要写进状态的说明（转人工、冻结时）
-pub async fn restart(client: &Client, app: &App, deploy: &Deployment, pods: &[Pod], range: (i32, i32), now: i64) -> Result<Option<String>, Error> {
+pub async fn restart(
+    client: &Client,
+    app: &App,
+    deploy: &Deployment,
+    pods: &[Pod],
+    range: (i32, i32),
+    now: i64,
+) -> Result<Option<String>, Error> {
     if frozen(app) {
         return Ok(None);
     }
@@ -350,10 +357,7 @@ mod tests {
                 phase: Some("Running".into()),
                 start_time: Some(Time(Timestamp::from_second(started).unwrap())),
                 container_statuses: Some(vec![ContainerStatus {
-                    state: Some(ContainerState {
-                        running: running.then(ContainerStateRunning::default),
-                        ..Default::default()
-                    }),
+                    state: Some(ContainerState { running: running.then(ContainerStateRunning::default), ..Default::default() }),
                     ..Default::default()
                 }]),
                 conditions: Some(vec![PodCondition {

@@ -154,7 +154,9 @@ pub async fn create(client: &Client, name: &str, tenant: &str, hours: i64, out: 
     println!("  租户：{tenant}；代表：{user}；有效期：{hours} 小时");
     println!("  凭据文件：{}（含令牌，请妥善保管）", out.display());
     println!("  接入 Claude Code：claude mcp add fuheng -- fuheng mcp --kubeconfig {}", out.display());
-    println!("  注意：AI 助手必须以单独的系统用户运行，只能读到这份凭据，读不到管理员的 kubeconfig（如 /etc/rancher/k3s/k3s.yaml、~/.kube/config）");
+    println!(
+        "  注意：AI 助手必须以单独的系统用户运行，只能读到这份凭据，读不到管理员的 kubeconfig（如 /etc/rancher/k3s/k3s.yaml、~/.kube/config）"
+    );
     println!("        和运行审批页的终端。否则它能以人的身份批准计划，平台的审批边界就不成立");
     Ok(())
 }

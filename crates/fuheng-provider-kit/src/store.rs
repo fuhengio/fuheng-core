@@ -129,6 +129,7 @@ pub struct Store {
     inner: Mutex<Inner>,
 }
 
+#[allow(clippy::large_enum_variant)] // 每次调用只构造一个，不值得装箱
 pub enum Admit {
     /// 新操作，调用方应开始执行
     New(OpRecord),
