@@ -130,7 +130,7 @@ fn tools() -> Value {
         {
             "name": "apply",
             "title": "提交并等待执行",
-            "description": "与 plan 相同，但计划获准后会等它执行完并返回结果（失败时平台自动回滚）。需人确认的计划不会执行，会返回计划编号，请让用户在审批页批准，再用 status 带 wait_seconds 等结果。",
+            "description": "与 plan 相同，但计划获准后会等它执行完并返回结果（失败时平台自动回滚）。需人确认的计划不会执行，会返回计划编号，请先告诉用户去审批页同意并等用户回复，用户说同意了再用 status 带 wait_seconds 等结果。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -144,7 +144,7 @@ fn tools() -> Value {
         {
             "name": "status",
             "title": "查看状态",
-            "description": "两种用法，二选一：查计划给 plan_id（可加 wait_seconds，平台会等到计划有结果、或等待中的计划被人批准并执行完再返回，期间不必反复调用）；\
+            "description": "两种用法，二选一：查计划给 plan_id（可加 wait_seconds，平台会等到计划有最终结果再返回，期间不必反复调用；计划还在等人同意时，先让用户去审批页同意，用户说同意了再等）；\
                 查对象给 kind（App、Data、Route、Credential 等），归属到项目的对象还要给 project 和 env，可加 name 只看一个。",
             "inputSchema": { "type": "object", "properties": {
                 "plan_id": { "type": "string", "description": "计划编号，如 plan-xxxx" },
@@ -381,7 +381,8 @@ fn next_step(p: &Plan) -> String {
     match p.status.as_ref().map(|s| s.state()).unwrap_or("draft") {
         "pending_approval" => format!(
             "下一步：这个计划需要人确认，AI 不能代为批准。请用大白话告诉用户这次要做什么（见上面给用户的说明），并请用户到审批页看一眼、点「同意，开始做」（编号 {id}；不要让用户自己敲命令）。\
-             然后用 status（plan_id: {id}，wait_seconds: 50）等用户批准和执行结果；还没结果就再调一次，不要连续快速查询。\n"
+             说完就停下来等用户回复，不要先调用 status 等待（用户还不知道要去同意，等也等不到）。\
+             用户说已经同意后，再用 status（plan_id: {id}，wait_seconds: 50）等执行结果；还没结果就再调一次，不要连续快速查询。\n"
         ),
         "approved" | "executing" => {
             format!(
