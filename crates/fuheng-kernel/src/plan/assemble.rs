@@ -340,7 +340,10 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
         if risk_rank(&class.risk_level) > risk_rank(&risk) {
             risk = class.risk_level.clone();
         }
-        score += reg.weight(&class.risk_level);
+        // 开发环境里的新建不计入累计（契约 cumulative.exempt，P8）
+        if !reg.cumulative.exempt(inp.env.as_deref(), i.op) {
+            score += reg.weight(&class.risk_level);
+        }
         irreversible |= class.reversibility != "reversible";
         let id = format!("s{}", n + 1);
         steps.push(Step {
@@ -570,11 +573,35 @@ mod tests {
     #[test]
     fn cumulative_score_escalates() {
         let reg = Registry::load();
-        let items: Vec<Item> = (0..2).map(|_| item("App", "create", None, Some(app("a")))).collect();
+        let items: Vec<Item> = (0..2).map(|_| item("App", "update", Some(app("a")), Some(app("b")))).collect();
         let st = assemble(&inputs(&reg, Some("dev"), vec![], 6), &items);
         let r = st.risk.unwrap();
         assert_eq!(r.cumulative_score, 12);
         assert!(r.escalated);
+        assert_eq!(st.status.as_deref(), Some("pending_approval"));
+    }
+
+    #[test]
+    fn dev_creates_do_not_accumulate() {
+        let reg = Registry::load();
+        // 开发环境第一次部署示例应用：4 项新建，不因累计升级
+        let items: Vec<Item> =
+            ["Data", "Data", "App", "Route"].iter().map(|k| item(k, "create", None, Some(json!({ "spec": {} })))).collect();
+        let st = assemble(&inputs(&reg, Some("dev"), vec![], 0), &items);
+        assert_eq!(st.risk.as_ref().unwrap().cumulative_score, 0);
+        assert_eq!(st.status.as_deref(), Some("approved"), "{:?}", st.message);
+        // 修改照常计分，累计到阈值照常升级
+        let st = assemble(&inputs(&reg, Some("dev"), vec![], 9), &[item("App", "update", Some(app("a")), Some(app("b")))]);
+        assert!(st.risk.unwrap().escalated);
+        // 生产环境的新建照常计分，并且要人确认
+        let mut i = item("App", "create", None, Some(app("a")));
+        i.env = Some("prod".into());
+        let st = assemble(&inputs(&reg, Some("prod"), vec![], 0), &[i]);
+        assert_eq!(st.risk.unwrap().cumulative_score, 3);
+        assert_eq!(st.status.as_deref(), Some("pending_approval"));
+        // 租户策略仍可要求开发环境的新建由人确认
+        let rule = ApprovalRule { action_class: "app.deploy".into(), env: Some("dev".into()), require: "human".into() };
+        let st = assemble(&inputs(&reg, Some("dev"), vec![rule], 0), &[item("App", "create", None, Some(app("a")))]);
         assert_eq!(st.status.as_deref(), Some("pending_approval"));
     }
 

@@ -178,7 +178,7 @@ const OVERVIEW: &str = "\
 和用户说话的方式（重要）：用平台做应用的人多半不懂技术，请像向导一样一步一步带着用户。
   1. 先弄清用户要什么：用一两句话问做什么用、给谁用。一次只问一个问题，能给选项就给选项（如“A. 先做个测试版自己试试  B. ……”）。
   2. 技术上的选择由你按默认做好，不要拿去问用户：名称、镜像、端口、数据分级、资源大小、怎么部署等。示例应用的默认做法见 catalog 的 samples。
-  3. 每做一步，用大白话说清：现在在做什么、大概要多久、用户接下来要做什么（如“请到审批页看一眼，点「同意，开始做」”）。
+  3. 每做一步，用大白话说清：现在在做什么、大概要多久、用户接下来要做什么（如“请点这个链接打开确认页，看一眼后点「同意，开始做」”，链接用平台给的）。
   4. 先做测试版给用户试，告诉用户网址和怎么试；用户说满意了，再问要不要上线正式版。
   5. 给用户的话里不要出现技术术语：不说 App、Data、Route、YAML、命名空间、镜像、副本、哈希、dev、prod、计划 这类词。
      说“测试版 / 正式版”“网站”“存资料的数据库”“网址”“这次的改动”；需要提编号时说“编号是 plan-xxx 的那一项”。
@@ -376,11 +376,21 @@ fn with_plain(p: &Plan) -> String {
     )
 }
 
+/// 审批页地址（fuheng mcp --console-url），用来给出某个计划的确认链接
+static CONSOLE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// 计划在审批页上的确认链接。链接本身不含登录凭据：没在浏览器里登录过审批页的人打开只会看到"需要登录"
+fn approve_link(p: &Plan) -> String {
+    let base = CONSOLE_URL.get().map(String::as_str).unwrap_or("http://127.0.0.1:7788");
+    format!("{base}/plan/{}/{}", p.namespace().unwrap_or_default(), p.name_any())
+}
+
 fn next_step(p: &Plan) -> String {
     let id = p.name_any();
+    let link = approve_link(p);
     match p.status.as_ref().map(|s| s.state()).unwrap_or("draft") {
         "pending_approval" => format!(
-            "下一步：这个计划需要人确认，AI 不能代为批准。请用大白话告诉用户这次要做什么（见上面给用户的说明），并请用户到审批页看一眼、点「同意，开始做」（编号 {id}；不要让用户自己敲命令）。\
+            "下一步：这个计划需要人确认，AI 不能代为批准。请用大白话告诉用户这次要做什么（见上面给用户的说明），并把这个确认链接原样发给用户：{link} ，请用户点开（在浏览器里打开这一项的确认页），看一眼后点「同意，开始做」，再回来说一声（编号 {id}；不要让用户自己敲命令）。\
              说完就停下来等用户回复，不要先调用 status 等待（用户还不知道要去同意，等也等不到）。\
              用户说已经同意后，再用 status（plan_id: {id}，wait_seconds: 50）等执行结果；还没结果就再调一次，不要连续快速查询。\n"
         ),
@@ -651,7 +661,8 @@ async fn handle(s: &Session, msg: &Value) -> Option<Value> {
     })
 }
 
-pub async fn serve(client: Client) -> Result<()> {
+pub async fn serve(client: Client, console_url: &str) -> Result<()> {
+    let _ = CONSOLE_URL.set(console_url.trim_end_matches('/').to_string());
     let s = Session::open(client).await?;
     eprintln!("[fuheng mcp] 已就绪：{}，租户 {}", s.user, s.tenant);
     // 标准输入在独立线程里读，避免阻塞运行时
@@ -738,7 +749,7 @@ mod tests {
     #[test]
     fn next_step_points_to_approval_page() {
         let s = next_step(&plan_with("pending_approval"));
-        assert!(s.contains("审批页") && s.contains("wait_seconds"), "{s}");
+        assert!(s.contains("http://127.0.0.1:7788/plan/f-acme/plan-a") && s.contains("wait_seconds"), "确认链接直达这一项：{s}");
         assert!(!s.contains("fuheng plan approve"), "不教用户敲命令：{s}");
     }
 

@@ -660,7 +660,17 @@ async fn recent_auto_score(client: &Client, plan: &Plan, reg: &Registry, now: i6
         let ran = matches!(st.state(), "executing" | "succeeded" | "failed" | "rolling_back" | "rolled_back" | "frozen");
         let recent = st.created_at.as_deref().and_then(parse_rfc3339).is_some_and(|t| now - t <= window);
         if auto && ran && recent {
-            score += st.steps.iter().filter_map(|s| reg.class(&s.action_class)).map(|c| reg.weight(&c.risk_level)).sum::<i64>();
+            let env = st.scope.as_ref().and_then(|s| s.env.as_deref());
+            // 开发环境里的新建不计入（契约 cumulative.exempt）；步骤的变更方式从同一对象的 changes 里取
+            let op =
+                |o: &fuheng_api::plan::ObjectRef| st.changes.iter().find(|c| c.object == *o).map(|c| c.op.as_str()).unwrap_or_default();
+            score += st
+                .steps
+                .iter()
+                .filter(|s| !reg.cumulative.exempt(env, op(&s.object)))
+                .filter_map(|s| reg.class(&s.action_class))
+                .map(|c| reg.weight(&c.risk_level))
+                .sum::<i64>();
         }
     }
     Ok(score)

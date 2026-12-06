@@ -135,12 +135,17 @@ $FH plan approve plan-agentrequest1 --wait --timeout 180 >/dev/null
 check "人批准 Agent 提交的计划后执行" "[ \"\$(pj plan-agentrequest1 '{.status.status}')\" = succeeded ] && [ \"\$(greeting_of)\" = from-agent ]"
 kubectl delete clusterrolebinding fuheng-e2e-harness fuheng-e2e-harness-review >/dev/null 2>&1; kubectl delete clusterrole fuheng-e2e-harness >/dev/null 2>&1
 
-step "9. 累计分值：一次改动太多，开发环境也要人确认"
-out=$($FH apply -f $EX/dev-batch.yaml 2>&1); PC=$(plan_id "$out")
-check "4 个步骤累计 12 分，达到阈值 10，升级为需人确认（KN-08）" \
+step "9. 累计分值：开发环境的新建不计入；一次修改太多，开发环境也要人确认"
+out=$($FH apply -f $EX/dev-batch.yaml --wait --timeout 300 2>&1); PB=$(plan_id "$out")
+check "开发环境一次新建 4 个应用：新建不计入累计，由策略放行，4 个应用都上线" \
+  "[ \"\$(pj $PB '{.status.risk.cumulativeScore}/{.status.risk.escalated}/{.status.approval.approvedBy.id}/{.status.status}')\" = 0/false/policy/succeeded ] && [ \$(kubectl -n $DEV get apps -o name | wc -l) -eq 4 ]"
+BATCH2=$(mktemp --suffix=.yaml)
+sed 's/^spec:$/spec:\n  env: [ { name: V, value: "2" } ]/' $EX/dev-batch.yaml > "$BATCH2"
+out=$($FH apply -f "$BATCH2" 2>&1); PC=$(plan_id "$out"); rm -f "$BATCH2"
+check "一次修改 4 个应用：累计 12 分，达到阈值 10，升级为需人确认（KN-08）" \
   "[ \"\$(pj $PC '{.status.risk.cumulativeScore}/{.status.risk.escalated}/{.status.status}')\" = 12/true/pending_approval ]"
 $FH plan approve $PC --wait --timeout 300 >/dev/null
-check "批准后 4 个应用都上线" "[ \"\$(pj $PC '{.status.status}')\" = succeeded ] && [ \$(kubectl -n $DEV get apps -o name | wc -l) -eq 4 ]"
+check "批准后 4 个应用按修改后的描述运行" "[ \"\$(pj $PC '{.status.status}')\" = succeeded ]"
 out=$($FH apply -f $EX/dev-change.yaml --wait --timeout 180 2>&1); PD=$(plan_id "$out")
 check "开发环境的单个改动按策略自动放行（人批准过的不计入累计分值）" "[ \"\$(pj $PD '{.status.approval.mode}/{.status.approval.approvedBy.id}/{.status.status}')\" = policy/policy/succeeded ]"
 

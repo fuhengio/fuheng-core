@@ -1,7 +1,8 @@
 # Copyright 2026 成都商盟互动科技有限公司
 # SPDX-License-Identifier: Apache-2.0
 
-# 一次提交四个应用：单个计划的累计分值 4 × 3 = 12，达到阈值 10，即使在开发环境也升级为需人确认（KN-08）
+# 一次提交四个应用。开发环境里的新建不计入累计（契约 cumulative.exempt），由策略放行；
+# e2e 随后把四个应用一起修改：4 × 3 = 12，达到阈值 10，即使在开发环境也升级为需人确认（KN-08）
 ---
 apiVersion: fuheng.dev/v0
 kind: App

@@ -55,7 +55,7 @@ dist/fuheng get apps
 | `fuheng delete -f <文件>` | 经计划删除对象，其下的工作负载随之清理；删除 Data 时保留数据 |
 | `fuheng credential set <名称> -t <租户>` | 从标准输入逐行录入凭证值（键=值） |
 | `fuheng agent create <名称> -t <租户>` | 给 AI 助手签发 Agent 身份，写出它专用的 kubeconfig |
-| `fuheng mcp --kubeconfig <文件>` | 以 Agent 身份运行 MCP 服务，供 Claude Code、DeepSeek 的 Harness 等接入 |
+| `fuheng mcp --kubeconfig <文件> [--console-url <审批页地址>]` | 以 Agent 身份运行 MCP 服务，供 Claude Code、DeepSeek 的 Harness 等接入。需人确认的计划，AI 会把直达这一项的确认链接发给用户（审批页地址默认 http://127.0.0.1:7788） |
 | `fuheng console` | 打开本机审批页：终端里打印一次性登录链接，用浏览器打开后才能查看和批准 |
 | `fuheng ca` | 导出平台根证书，内网和开发环境的域名证书由它签发 |
 | `fuheng install --acme-directory letsencrypt --acme-email <邮箱>` | 公网域名的证书自动向 Let's Encrypt 申请（域名解析到本机、80 端口可从公网访问） |

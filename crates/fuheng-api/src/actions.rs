@@ -42,6 +42,22 @@ pub struct Cumulative {
     pub window_minutes: i64,
     pub weights: BTreeMap<String, i64>,
     pub escalate_at: i64,
+    /// 不计入累计的步骤：这些环境里的新建（契约 cumulative.exempt）
+    #[serde(default)]
+    pub exempt: Vec<Exempt>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Exempt {
+    pub env: String,
+    pub op: String,
+}
+
+impl Cumulative {
+    /// 某环境里某种变更的步骤是否不计入累计分值
+    pub fn exempt(&self, env: Option<&str>, op: &str) -> bool {
+        env.is_some_and(|e| self.exempt.iter().any(|x| x.env == e && x.op == op))
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]

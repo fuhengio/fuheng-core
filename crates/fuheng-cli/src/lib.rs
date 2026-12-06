@@ -93,6 +93,9 @@ enum Cmd {
         /// Agent 的 kubeconfig（由 fuheng agent create 生成）；省略时用当前 kubeconfig
         #[arg(long)]
         kubeconfig: Option<PathBuf>,
+        /// 审批页在用户浏览器里的地址：AI 把计划的确认链接发给用户，一点就打开那一项
+        #[arg(long, default_value = "http://127.0.0.1:7788")]
+        console_url: String,
     },
     /// 导出平台根证书（PEM）：开发环境的域名证书由它签发，浏览器或 curl 信任它之后即可访问
     Ca,
@@ -478,7 +481,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             agent::create(&client, &name, &tenant, hours, &output).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Mcp { kubeconfig } => {
+        Cmd::Mcp { kubeconfig, console_url } => {
             let client = match kubeconfig {
                 Some(path) => {
                     let kc = kube::config::Kubeconfig::read_from(&path).with_context(|| format!("读取 {}", path.display()))?;
@@ -487,7 +490,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 None => client().await?,
             };
-            mcp::serve(client).await?;
+            mcp::serve(client, &console_url).await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Ca => {
