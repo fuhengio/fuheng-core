@@ -4,17 +4,21 @@
 
 ## 现状
 
-M1 开发中。已完成四个迭代：
+**v0.1.0（待发布）**：M1 的开发内容已全部完成，M1 的验证还没有全部完成（H1 未测、H3 执行未完成）。各项假设的验证状态、已知限制和与契约的偏离见 [CHANGELOG.md](CHANGELOG.md)。只用于测试数据：托管级能力包还没有备份与恢复。
+
+M1 分五个迭代和两项补充：
 
 - 迭代 1：写一份 App 描述，用命令行提交，内核把它跑起来。见 [docs/m1-iteration1.md](docs/m1-iteration1.md)。
 - 迭代 2：PostgreSQL 参考能力包按契约接入，App 声明依赖后自动连上，凭证走 Credential。见 [docs/m1-iteration2.md](docs/m1-iteration2.md)。
 - 迭代 3：任何变更先出计划，批准后才执行，失败自动回滚；AI 助手绕不过计划，也不能替人批准。见 [docs/m1-iteration3.md](docs/m1-iteration3.md)。
 - 迭代 4：AI 助手经 MCP 接入，在对话里完成提交计划到查看结果的全过程；入口网关自动配域名和证书。见 [docs/m1-iteration4.md](docs/m1-iteration4.md)。
+- 迭代 5：多租户的网络隔离与配额，缓存能力包，示例留言板，一条命令安装。见 [docs/m1-iteration5.md](docs/m1-iteration5.md)。
+- 补充：换一个缓存实现（Garnet），内核不改、应用无感（H2）。见 [docs/m1-h2.md](docs/m1-h2.md)。
 - 补充：公网域名自动申请证书（ACME），规则层自愈（重启卡住的副本、补回被改少的副本数，有频率上限，超限转人工）。见 [docs/m1-acme-recover.md](docs/m1-acme-recover.md)。
 
 M0 技术摸底的结论见 [spikes/README.md](spikes/README.md)。
 
-目前支持：镜像来源的 App（端口、健康检查、副本数、资源、环境变量、优雅退出）、PostgreSQL 数据对象（共用或独立实例）、生成型和录入型凭证、App 对 Data 和 App 的依赖。描述合法但尚不支持的写法（从代码仓库构建、备份、多副本数据库等）会进入 `Unsupported` 阶段并列出缺少什么，不会假装成功。
+目前支持：镜像来源的 App（端口、健康检查、副本数、资源、环境变量、优雅退出）、PostgreSQL 数据对象（共用或独立实例）、兼容 Redis 协议的缓存（Valkey 或 Garnet，每个 Data 独立实例）、生成型和录入型凭证、App 对 Data 和 App 的依赖。描述合法但尚不支持的写法（从代码仓库构建、备份、多副本数据库等）会进入 `Unsupported` 阶段并列出缺少什么，不会假装成功。
 
 ## 目录
 
@@ -25,7 +29,10 @@ M0 技术摸底的结论见 [spikes/README.md](spikes/README.md)。
 | [crates/fuheng-kernel](crates/fuheng-kernel) | 内核控制器：协调 App、Data、Credential，回写状态 |
 | [crates/fuheng-cli](crates/fuheng-cli) | 命令行 `fuheng`（简写 `fh`）：提交计划、审批页、MCP 服务、Agent 身份 |
 | [crates/fuheng-gateway](crates/fuheng-gateway) | 入口网关基础版：按 Route 转发，按域名选证书，限流 |
+| [crates/fuheng-provider-kit](crates/fuheng-provider-kit) | 能力包共用的生命周期服务框架：调用方认证、操作记录、幂等 |
 | [packages/pg-hosted](packages/pg-hosted) | PostgreSQL 托管级参考能力包 |
+| [packages/kv-hosted](packages/kv-hosted)、[packages/kv-garnet](packages/kv-garnet) | 缓存托管级参考能力包（Valkey、Garnet），兼容 Redis 协议 |
+| [samples/guestbook](samples/guestbook) | 示例留言板，H1 测试与迭代 5 验收用 |
 | [contract/](contract/) | 所依赖的契约版本：CRD、对象注册表、生命周期接口，用 `scripts/sync-contract.sh` 从契约仓库同步 |
 | [deploy/](deploy/) | 内核与参考能力包的部署清单，由 `fuheng install` 使用 |
 | [examples/](examples/) | 各迭代的验收用例 |

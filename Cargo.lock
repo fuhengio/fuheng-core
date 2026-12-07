@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "fuheng-api"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "k8s-openapi",
  "kube",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "fuheng-cli"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "fuheng-gateway"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "fuheng-kernel"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "fuheng-proto"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "fuheng-provider-kit"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "fuheng-api",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "guestbook"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "kv-garnet"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "fuheng-api",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "kv-hosted"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "fuheng-api",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "pg-hosted"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "fuheng-api",
