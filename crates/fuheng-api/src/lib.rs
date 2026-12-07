@@ -8,6 +8,7 @@
 //! 因为内核从不整体回写 spec。
 
 pub mod actions;
+pub mod agent;
 pub mod app;
 pub mod data;
 pub mod describe;

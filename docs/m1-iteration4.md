@@ -8,7 +8,7 @@
 
 | 组件 | 说明 |
 |---|---|
-| Agent 身份 | `fuheng agent create`：人给 AI 助手签发有范围、有时效的身份（租户命名空间里的服务账号），记下代表的人；写出只含令牌的 kubeconfig |
+| Agent 身份 | `fuheng agent create`：人给 AI 助手签发有范围、有时效的身份（租户命名空间里的服务账号），记下代表的人；写出只含令牌的 kubeconfig。有效期默认 8 小时、最长 72 小时；授权逐个列出 Agent 账号，租户命名空间里的其他服务账号不是 Agent；`fuheng agent revoke` 撤销，令牌约 10 秒内失效；`fuheng agent list` 列出（M1 评审 G-01，2026-12-07） |
 | MCP 服务 | `fuheng mcp`：标准输入输出的 MCP 服务，五个面向意图的工具 catalog、plan、apply、status、diagnose；只以 Agent 身份运行 |
 | 审批页 | `fuheng console`：本机网页，列出计划、展示变更与哈希，以本人身份批准或驳回；只能由人使用 |
 | 入口网关 | `fuheng-gateway`：Rust 写的入口网关基础版，按 Route 转发，HTTPS 按域名选证书，HTTP 重定向到 HTTPS，按入口限流；占用节点的 80、443 端口 |
@@ -24,6 +24,8 @@ fuheng agent create harness -t demo -o harness.kubeconfig
 claude mcp add fuheng -- fuheng mcp --kubeconfig harness.kubeconfig
 # 人：打开审批页，批准 AI 提交的计划
 fuheng console
+# 人：不用时撤销（令牌约 10 秒内失效）
+fuheng agent revoke harness -t demo
 ```
 
 在 AI 助手里说"在 demo 租户的开发环境上线一个 nginx 网站，要能通过域名访问"，助手查目录、写描述、提交计划；开发环境按策略放行并执行，生产环境等人在审批页批准。

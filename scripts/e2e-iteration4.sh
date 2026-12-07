@@ -47,6 +47,13 @@ out=$(KUBECONFIG=$AK $FH console --port 7790 2>&1); echo "    $out" | head -1
 check "Agent 身份不能打开审批页" "grep -q '审批页只能由人使用' <<<\"\$out\""
 out=$(KUBECONFIG=/etc/rancher/k3s/k3s.yaml $FH mcp 2>&1 </dev/null); echo "    $out" | head -1
 check "人的身份不能运行 MCP 服务（避免 AI 拿到批准权）" "grep -q '只能以 Agent 身份运行' <<<\"\$out\""
+# M1 评审 G-01：授权逐个列出 Agent 账号，租户命名空间里的其他服务账号（如 default）不是 Agent
+check "Agent 授权只列出 Agent 账号本身，不授予整个服务账号组（G-01）" \
+  "[ \"\$(kubectl -n f-demo get rolebinding fuheng-agent -o jsonpath='{range .subjects[*]}{.kind}/{.name} {end}')\" = 'ServiceAccount/agent-harness ' ]"
+check "租户命名空间的 default 服务账号不能提交计划（G-01）" \
+  "[ \"\$(kubectl auth can-i create plans.fuheng.dev -n f-demo --as=system:serviceaccount:f-demo:default 2>/dev/null)\" = no ] && [ \"\$(kubectl auth can-i create plans.fuheng.dev -n f-demo --as=system:serviceaccount:f-demo:agent-harness 2>/dev/null)\" = yes ]"
+out=$($FH agent create long -t demo --hours 720 -o /dev/null 2>&1)
+check "有效期上限 72 小时，30 天被拒绝（G-01）" "grep -q '1 到 72 小时' <<<\"\$out\" && ! kubectl -n f-demo get sa agent-long >/dev/null 2>&1"
 
 step "3. AI 助手经 MCP 查目录、提交并等执行（开发环境按策略放行）"
 t0=$(date +%s.%N)
@@ -145,6 +152,23 @@ out=$(mcp plan "{\"descriptions_file\":\"$EX/tcp-route.yaml\"}")
 check "四层入口：生成计划时被拒绝并说明" "grep -q '四层入口' <<<\"\$out\" && grep -q '计划没有生成或被驳回' <<<\"\$out\""
 out=$(mcp plan '{}')
 check "参数不全：返回可行的修正提示" "grep -q 'descriptions 和 delete 至少给一个' <<<\"\$out\""
+# M1 评审 G-01：撤销 Agent 身份后令牌立即失效、授权去掉，其他 Agent 不受影响
+AK2=$(mktemp)
+$FH agent create temp -t demo --hours 1 -o "$AK2" >/dev/null 2>&1
+check "第二个 Agent 能查看计划，且两个 Agent 都列在授权里" \
+  "KUBECONFIG=$AK2 kubectl -n f-demo get plans.fuheng.dev >/dev/null 2>&1 && $FH agent list -t demo | grep -q agent-temp && [ \"\$(kubectl -n $DEV get rolebinding fuheng-agent -o jsonpath='{.subjects[*].name}')\" = 'agent-harness agent-temp' ]"
+out=$($FH agent revoke temp -t demo 2>&1); echo "    $out"
+# 先取输出再匹配：直接接 grep -q 会让 kubectl 收到 SIGPIPE，pipefail 下整条管道算失败。最多等 30 秒
+t0=$(date +%s); gone=""
+for i in $(seq 1 30); do
+  r=$(KUBECONFIG=$AK2 kubectl -n f-demo get plans.fuheng.dev 2>&1)
+  grep -qiE 'unauthorized|must be logged in|provide credentials' <<<"$r" && { gone=$(( $(date +%s) - t0 )); break; }
+  sleep 1
+done
+check "fuheng agent revoke：账号删除，令牌在 ${gone:-?} 秒内失效（G-01）" "! kubectl -n f-demo get sa agent-temp >/dev/null 2>&1 && [ -n \"$gone\" ]"
+check "撤销后各命名空间的授权只剩其他 Agent，原 Agent 照常可用" \
+  "[ \"\$(kubectl -n $DEV get rolebinding fuheng-agent -o jsonpath='{.subjects[*].name}')\" = agent-harness ] && KUBECONFIG=$AK kubectl -n f-demo get plans.fuheng.dev >/dev/null 2>&1"
+rm -f "$AK2"
 
 step "8. 资源"
 for proc in fuheng-kernel fuheng-gateway; do

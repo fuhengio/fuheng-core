@@ -25,7 +25,7 @@ use fuheng_api::{
 };
 use k8s_openapi::api::{
     core::v1::{Namespace, ServiceAccount},
-    rbac::v1::{RoleBinding, RoleRef, Subject},
+    rbac::v1::{RoleBinding, RoleRef},
 };
 use kube::{
     Client, ResourceExt,
@@ -398,8 +398,10 @@ async fn on_behalf_of(client: &Client, user: &str) -> Result<Option<String>, Err
     Ok(sa.and_then(|s| s.annotations().get(ON_BEHALF_OF_ANNOTATION).cloned()))
 }
 
-/// 让租户的 Agent（租户命名空间里的服务账号）在该命名空间里能查看对象、提交计划（读日志另按数据分级授予，见 tenancy.rs）
+/// 让租户的 Agent（fuheng agent create 建立的服务账号，逐个列出，不含租户命名空间里的其他服务账号；
+/// M1 评审 G-01）在该命名空间里能查看对象、提交计划（读日志另按数据分级授予，见 tenancy.rs）
 pub async fn grant_agents(client: &Client, ns: &str, tenant: &str) -> Result<(), Error> {
+    let subjects = fuheng_api::agent::subjects(client, tenant).await?;
     let rb = RoleBinding {
         metadata: ObjectMeta {
             name: Some(AGENT_ROLE.into()),
@@ -408,12 +410,7 @@ pub async fn grant_agents(client: &Client, ns: &str, tenant: &str) -> Result<(),
             ..Default::default()
         },
         role_ref: RoleRef { api_group: Some("rbac.authorization.k8s.io".into()), kind: "ClusterRole".into(), name: AGENT_ROLE.into() },
-        subjects: Some(vec![Subject {
-            kind: "Group".into(),
-            name: format!("system:serviceaccounts:{}", tenant_namespace(tenant)),
-            api_group: Some("rbac.authorization.k8s.io".into()),
-            ..Default::default()
-        }]),
+        subjects: Some(subjects),
     };
     Api::<RoleBinding>::namespaced(client.clone(), ns)
         .patch(AGENT_ROLE, &PatchParams::apply(KERNEL_MANAGER).force(), &Patch::Apply(&rb))

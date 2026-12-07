@@ -24,7 +24,7 @@ use k8s_openapi::{
     api::{
         core::v1::{LimitRange, LimitRangeItem, LimitRangeSpec, Namespace, ResourceQuota, ResourceQuotaSpec},
         networking::v1::{NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort, NetworkPolicySpec},
-        rbac::v1::{RoleBinding, RoleRef, Subject},
+        rbac::v1::{RoleBinding, RoleRef},
     },
     apimachinery::pkg::{
         api::resource::Quantity,
@@ -321,12 +321,8 @@ async fn logs_access(client: &Client, ns: &str, tenant: &str) -> Result<(), Erro
                 kind: "ClusterRole".into(),
                 name: AGENT_LOGS_ROLE.into(),
             },
-            subjects: Some(vec![Subject {
-                kind: "Group".into(),
-                name: format!("system:serviceaccounts:{}", tenant_namespace(tenant)),
-                api_group: Some("rbac.authorization.k8s.io".into()),
-                ..Default::default()
-            }]),
+            // 只授予 Agent 账号本身，不授予租户命名空间里的全部服务账号（G-01）
+            subjects: Some(fuheng_api::agent::subjects(client, tenant).await?),
         };
         rbs.patch(AGENT_LOGS_ROLE, &PatchParams::apply(KERNEL_MANAGER).force(), &Patch::Apply(&rb)).await?;
     } else if rbs.get_opt(AGENT_LOGS_ROLE).await?.is_some() {

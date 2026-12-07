@@ -5,6 +5,7 @@
 //!
 //! Agent 是租户命名空间里的服务账号，绑定到签发它的人。它在本租户内能查看对象、提交计划、
 //! 读日志和事件；不能直接写对象，不能批准计划（准入策略），也看不到别的租户。
+//! 授权逐个列出 Agent 账号，租户命名空间里的其他服务账号不是 Agent；fuheng agent revoke 撤销（M1 评审 G-01）。
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -13,7 +14,7 @@ use base64::Engine;
 use fuheng_api::{
     CLI_MANAGER, labels,
     naming::tenant_namespace,
-    plan::{AGENT_ROLE, ON_BEHALF_OF_ANNOTATION},
+    plan::{AGENT_LOGS_ROLE, AGENT_ROLE, ON_BEHALF_OF_ANNOTATION},
 };
 use k8s_openapi::api::{
     core::v1::{Namespace, ServiceAccount},
@@ -21,36 +22,96 @@ use k8s_openapi::api::{
 };
 use kube::{
     Client, ResourceExt,
-    api::{Api, ListParams, ObjectMeta, Patch, PatchParams, PostParams},
+    api::{Api, DeleteParams, ListParams, ObjectMeta, Patch, PatchParams, PostParams},
     config::Kubeconfig,
 };
 use serde_json::json;
 
 use crate::plans::whoami;
 
-pub fn agent_account(name: &str) -> String {
-    format!("agent-{name}")
-}
+pub use fuheng_api::agent::account as agent_account;
 
-/// 在命名空间里把 Agent 角色授予租户的全部 Agent
-async fn bind(client: &Client, ns: &str, tenant: &str) -> Result<()> {
+/// 令牌有效期上限（小时）。默认 8 小时；原先上限为 30 天（M1 评审 G-01）
+pub const MAX_HOURS: i64 = 72;
+
+/// 在命名空间里把 Agent 角色授予租户现有的 Agent 账号（逐个列出，G-01）。
+/// 内核授予的读日志角色若已存在，同步更新主体；是否授予读日志仍由内核按数据分级决定
+async fn bind(client: &Client, ns: &str, subjects: &[Subject]) -> Result<()> {
+    let rbs = Api::<RoleBinding>::namespaced(client.clone(), ns);
     let rb = RoleBinding {
         metadata: ObjectMeta { name: Some(AGENT_ROLE.into()), namespace: Some(ns.into()), ..Default::default() },
         role_ref: RoleRef { api_group: Some("rbac.authorization.k8s.io".into()), kind: "ClusterRole".into(), name: AGENT_ROLE.into() },
-        subjects: Some(vec![Subject {
-            kind: "Group".into(),
-            name: format!("system:serviceaccounts:{}", tenant_namespace(tenant)),
-            api_group: Some("rbac.authorization.k8s.io".into()),
-            ..Default::default()
-        }]),
+        subjects: Some(subjects.to_vec()),
     };
-    Api::<RoleBinding>::namespaced(client.clone(), ns)
-        .patch(AGENT_ROLE, &PatchParams::apply(CLI_MANAGER).force(), &Patch::Apply(&rb))
+    rbs.patch(AGENT_ROLE, &PatchParams::apply(CLI_MANAGER).force(), &Patch::Apply(&rb))
         .await
         .with_context(|| format!("在 {ns} 授权失败"))?;
+    if rbs.get_opt(AGENT_LOGS_ROLE).await?.is_some() {
+        rbs.patch(AGENT_LOGS_ROLE, &PatchParams::default(), &Patch::Merge(json!({ "subjects": subjects })))
+            .await
+            .with_context(|| format!("在 {ns} 更新读日志授权失败"))?;
+    }
     Ok(())
 }
 
+/// 按租户现有的 Agent 账号，重写租户命名空间和全部项目命名空间里的授权
+async fn rebind_all(client: &Client, tenant: &str) -> Result<()> {
+    let subjects = fuheng_api::agent::subjects(client, tenant).await?;
+    let nss: Api<Namespace> = Api::all(client.clone());
+    let ns = tenant_namespace(tenant);
+    bind(client, &ns, &subjects).await?;
+    // 已有的项目命名空间；之后新建的由内核授权
+    for n in nss.list(&ListParams::default().labels(&format!("{}={tenant}", labels::TENANT))).await?.items {
+        if let Some(n) = n.metadata.name.filter(|n| *n != ns) {
+            bind(client, &n, &subjects).await?;
+        }
+    }
+    Ok(())
+}
+
+/// fuheng agent revoke：删除 Agent 账号，它签发过的令牌随之全部失效，并从各命名空间的授权里去掉
+pub async fn revoke(client: &Client, name: &str, tenant: &str) -> Result<()> {
+    let user = whoami(client).await?;
+    if user.starts_with("system:serviceaccount:") {
+        bail!("只有人可以撤销 Agent 身份，当前身份是服务账号 {user}");
+    }
+    let ns = tenant_namespace(tenant);
+    let account = agent_account(name);
+    let sas: Api<ServiceAccount> = Api::namespaced(client.clone(), &ns);
+    match sas.get_opt(&account).await? {
+        Some(sa) if fuheng_api::agent::is_agent(&sa) => {
+            sas.delete(&account, &DeleteParams::default()).await.context("删除 Agent 身份失败")?;
+        }
+        Some(_) => bail!("{ns} 里的 {account} 不是 fuheng agent create 签发的 Agent 身份，没有改动"),
+        None => println!("租户 {tenant} 没有 Agent {name}，只核对授权"),
+    }
+    rebind_all(client, tenant).await?;
+    println!(
+        "已撤销 Agent 身份 {account}（租户 {tenant}）：它的令牌随即失效（集群对令牌校验结果有约 10 秒缓存），各命名空间的授权已去掉它"
+    );
+    Ok(())
+}
+
+/// fuheng agent list：列出租户的 Agent 身份和各自代表的人
+pub async fn list(client: &Client, tenant: &str) -> Result<()> {
+    let ns = tenant_namespace(tenant);
+    let sas = Api::<ServiceAccount>::namespaced(client.clone(), &ns)
+        .list(&ListParams::default().labels(fuheng_api::agent::AGENT_LABEL))
+        .await?
+        .items;
+    let agents: Vec<&ServiceAccount> = sas.iter().filter(|s| fuheng_api::agent::is_agent(s)).collect();
+    if agents.is_empty() {
+        println!("租户 {tenant} 没有 Agent 身份");
+        return Ok(());
+    }
+    println!("{:<24} {:<24} 签发时间", "AGENT", "代表");
+    for s in agents {
+        let by = s.annotations().get(ON_BEHALF_OF_ANNOTATION).cloned().unwrap_or_else(|| "-".into());
+        let at = s.metadata.creation_timestamp.as_ref().map(|t| t.0.to_string()).unwrap_or_default();
+        println!("{:<24} {:<24} {at}", s.name_any(), by);
+    }
+    Ok(())
+}
 /// 取当前 kubeconfig 里集群的地址和根证书，用来给 Agent 写一份只含令牌的 kubeconfig
 fn current_cluster() -> Result<(String, String)> {
     let kc = Kubeconfig::read().context("读取 kubeconfig 失败")?;
@@ -83,8 +144,8 @@ pub async fn create(client: &Client, name: &str, tenant: &str, hours: i64, out: 
     if user.starts_with("system:serviceaccount:") {
         bail!("只有人可以签发 Agent 身份，当前身份是服务账号 {user}");
     }
-    if !(1..=24 * 30).contains(&hours) {
-        bail!("有效期应在 1 小时到 30 天之间");
+    if !(1..=MAX_HOURS).contains(&hours) {
+        bail!("有效期应在 1 到 {MAX_HOURS} 小时之间；到期后重新签发，不用时用 fuheng agent revoke 撤销");
     }
     let ns = tenant_namespace(tenant);
     let nss: Api<Namespace> = Api::all(client.clone());
@@ -110,7 +171,7 @@ pub async fn create(client: &Client, name: &str, tenant: &str, hours: i64, out: 
         metadata: ObjectMeta {
             name: Some(account.clone()),
             namespace: Some(ns.clone()),
-            labels: Some(BTreeMap::from([(labels::TENANT.into(), tenant.into()), ("fuheng.dev/agent".into(), name.into())])),
+            labels: Some(BTreeMap::from([(labels::TENANT.into(), tenant.into()), (fuheng_api::agent::AGENT_LABEL.into(), name.into())])),
             annotations: Some(BTreeMap::from([(ON_BEHALF_OF_ANNOTATION.into(), user.clone())])),
             ..Default::default()
         },
@@ -122,12 +183,7 @@ pub async fn create(client: &Client, name: &str, tenant: &str, hours: i64, out: 
     sas.patch(&account, &PatchParams::apply(CLI_MANAGER).force(), &Patch::Apply(&sa)).await.context("创建 Agent 身份失败")?;
 
     // 租户命名空间和该租户已有的项目命名空间；之后新建的项目命名空间由内核授权
-    bind(client, &ns, tenant).await?;
-    for n in nss.list(&ListParams::default().labels(&format!("{}={tenant}", labels::TENANT))).await?.items {
-        if let Some(n) = n.metadata.name.filter(|n| *n != ns) {
-            bind(client, &n, tenant).await?;
-        }
-    }
+    rebind_all(client, tenant).await?;
 
     // 按 JSON 构造令牌请求，不依赖 k8s-openapi 各版本里字段是否可选的差异
     let tr = json!({ "apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": { "expirationSeconds": hours * 3600 } });
@@ -151,7 +207,7 @@ pub async fn create(client: &Client, name: &str, tenant: &str, hours: i64, out: 
         std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600))?;
     }
     println!("已签发 Agent 身份 {account}");
-    println!("  租户：{tenant}；代表：{user}；有效期：{hours} 小时");
+    println!("  租户：{tenant}；代表：{user}；有效期：{hours} 小时（不用时撤销：fuheng agent revoke {name} -t {tenant}）");
     println!("  凭据文件：{}（含令牌，请妥善保管）", out.display());
     println!("  接入 Claude Code：claude mcp add fuheng -- fuheng mcp --kubeconfig {}", out.display());
     println!(

@@ -61,9 +61,10 @@ rules:
   - apiGroups: [""]
     resources: [limitranges, resourcequotas]
     verbs: [get, list, watch, create, patch, update, delete]
+  # Agent 角色逐个授予 fuheng agent create 建立的账号，内核要列出它们（M1 评审 G-01）
   - apiGroups: [""]
     resources: [serviceaccounts]
-    verbs: [get]
+    verbs: [get, list]
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [rolebindings]
     verbs: [get, create, patch, update, delete]

@@ -207,12 +207,23 @@ enum AgentCmd {
         name: String,
         #[arg(short = 't', long)]
         tenant: String,
-        /// 有效期（小时）
+        /// 有效期（小时），最长 72 小时
         #[arg(long, default_value_t = 8)]
         hours: i64,
         /// 写到哪个文件
         #[arg(short = 'o', long, default_value = "fuheng-agent.kubeconfig")]
         output: PathBuf,
+    },
+    /// 撤销 Agent 身份：删除其账号，签发过的令牌随即失效（约 10 秒内）
+    Revoke {
+        name: String,
+        #[arg(short = 't', long)]
+        tenant: String,
+    },
+    /// 列出租户的 Agent 身份
+    List {
+        #[arg(short = 't', long)]
+        tenant: String,
     },
 }
 
@@ -479,6 +490,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Agent { action: AgentCmd::Create { name, tenant, hours, output } } => {
             let client = client().await?;
             agent::create(&client, &name, &tenant, hours, &output).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Agent { action: AgentCmd::Revoke { name, tenant } } => {
+            let client = client().await?;
+            agent::revoke(&client, &name, &tenant).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Agent { action: AgentCmd::List { tenant } } => {
+            let client = client().await?;
+            agent::list(&client, &tenant).await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Mcp { kubeconfig, console_url } => {
