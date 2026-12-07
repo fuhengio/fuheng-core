@@ -61,6 +61,12 @@ external_harness:
   default_egress_bytes_per_session: 1048576
   # 取值为 deny 时允许返回的东西
   deny_returns: [status, count]
+  # 本列的规则管到哪些返回内容。业务数据可能夹在应用日志、告警事件的说明、容器的等待说明和退出信息、
+  # 以及出错时的说明里，这些和查询结果一样按所涉数据的分级处理（2026-12-07 收紧，来源 M1 评审 G-06）。
+  # 为 deny 时，事件和容器状态只返回原因代码（如 BackOff、Unhealthy、退出码），不返回说明原文
+  applies_to: [result, log, event_message, container_message, error]
+  # 计入会话累计出站量的返回：除平台自己的说明（catalog）外全部计入，出错时的说明也计入
+  egress_counts: [result, log, event_message, container_message, error]
 
 # 分级的确定方式
 classification:

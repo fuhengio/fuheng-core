@@ -536,6 +536,37 @@ async fn logs_withheld(s: &Session, app: &App, ns: &str) -> Result<Option<String
     Ok((!denied.is_empty()).then(|| denied.join("、")))
 }
 
+/// 一个容器的状态。受限时只给原因和退出码，不给说明原文
+fn container_line(cs: &k8s_openapi::api::core::v1::ContainerStatus, withheld: bool) -> String {
+    let state = cs.state.clone().unwrap_or_default();
+    let detail = if let Some(w) = state.waiting {
+        let msg = if withheld { String::new() } else { w.message.unwrap_or_default() };
+        format!("等待：{} {msg}", w.reason.unwrap_or_default())
+    } else if let Some(t) = state.terminated {
+        format!("已退出：{}，退出码 {}", t.reason.unwrap_or_default(), t.exit_code)
+    } else {
+        "运行中".into()
+    };
+    format!("{}；就绪 {}；重启 {} 次", detail.trim(), cs.ready, cs.restart_count)
+}
+
+/// 事件是否关于这个应用：应用本身、它的 Pod，或名为"应用名-编号"的副本集
+fn about_app(e: &Event, app: &str, pods: &BTreeSet<String>) -> bool {
+    let o = &e.involved_object;
+    let Some(n) = o.name.as_deref() else { return false };
+    match o.kind.as_deref() {
+        Some("Pod") => pods.contains(n),
+        Some("ReplicaSet") => n.strip_prefix(app).and_then(|r| r.strip_prefix('-')).is_some_and(|h| !h.contains('-')),
+        _ => n == app,
+    }
+}
+
+/// 一条告警事件。受限时只给原因（如 BackOff、Unhealthy），不给说明原文
+fn event_line(e: &Event, withheld: bool) -> String {
+    let reason = e.reason.clone().unwrap_or_default();
+    if withheld { reason } else { format!("{reason}：{}", e.message.clone().unwrap_or_default().trim()) }
+}
+
 async fn diagnose(s: &Session, args: Value) -> Result<String> {
     let kind = kind_arg(&args)?;
     let name = args["name"].as_str().ok_or_else(|| anyhow!("缺少 name"))?;
@@ -545,38 +576,52 @@ async fn diagnose(s: &Session, args: Value) -> Result<String> {
         return Ok(out);
     }
     let app = Api::<App>::namespaced(s.client.clone(), &ns).get(name).await?;
+    // 事件说明和容器的等待说明里可能带着应用自己的输出（如健康检查的响应内容），按数据分级与日志同样处理（G-06）
+    let withheld = logs_withheld(s, &app, &ns).await?;
     let pods =
         Api::<Pod>::namespaced(s.client.clone(), &ns).list(&ListParams::default().labels(&format!("{}={name}", labels::APP))).await?.items;
-    out.push_str(&format!("容器（{} 个）：\n", pods.len()));
+    out.push_str(&format!(
+        "容器（{} 个）：
+",
+        pods.len()
+    ));
     for p in &pods {
         let st = p.status.clone().unwrap_or_default();
         for cs in st.container_statuses.unwrap_or_default() {
-            let state = cs.state.clone().unwrap_or_default();
-            let detail = if let Some(w) = state.waiting {
-                format!("等待：{} {}", w.reason.unwrap_or_default(), w.message.unwrap_or_default())
-            } else if let Some(t) = state.terminated {
-                format!("已退出：{}，退出码 {}", t.reason.unwrap_or_default(), t.exit_code)
-            } else {
-                "运行中".into()
-            };
-            out.push_str(&format!("  {}：{}；就绪 {}；重启 {} 次\n", p.name_any(), detail.trim(), cs.ready, cs.restart_count));
+            out.push_str(&format!(
+                "  {}：{}
+",
+                p.name_any(),
+                container_line(&cs, withheld.is_some())
+            ));
         }
     }
     let events = Api::<Event>::namespaced(s.client.clone(), &ns).list(&ListParams::default()).await?.items;
-    let mut warn: Vec<&Event> = events
-        .iter()
-        .filter(|e| e.type_.as_deref() == Some("Warning") && e.involved_object.name.as_deref().is_some_and(|n| n.starts_with(name)))
-        .collect();
+    let pod_names: BTreeSet<String> = pods.iter().map(|p| p.name_any()).collect();
+    let mut warn: Vec<&Event> = events.iter().filter(|e| e.type_.as_deref() == Some("Warning") && about_app(e, name, &pod_names)).collect();
     warn.sort_by_key(|e| e.last_timestamp.clone().map(|t| t.0));
     if !warn.is_empty() {
-        out.push_str("最近的告警事件：\n");
+        out.push_str(
+            "最近的告警事件：
+",
+        );
         for e in warn.iter().rev().take(5) {
-            out.push_str(&format!("  {}：{}\n", e.reason.clone().unwrap_or_default(), e.message.clone().unwrap_or_default().trim()));
+            out.push_str(&format!(
+                "  {}
+",
+                event_line(e, withheld.is_some())
+            ));
+        }
+        if let Some(classes) = &withheld {
+            out.push_str(&format!(
+                "  （该应用处理 {classes} 分级的数据，事件只给原因，不给说明原文）
+"
+            ));
         }
     }
     if let Some(p) = pods.first() {
         let lp = LogParams { tail_lines: Some(LOG_LINES), ..Default::default() };
-        match logs_withheld(s, &app, &ns).await? {
+        match withheld {
             Some(classes) => out.push_str(&format!(
                 "日志：该应用处理 {classes} 分级的数据，按平台规则不向外部 AI 助手返回日志内容。请让用户在平台内查看。\n"
             )),
@@ -623,6 +668,18 @@ async fn call(s: &Session, name: &str, args: Value) -> Result<String> {
     }
 }
 
+/// 工具调用的返回：正常结果和错误说明都计入出站额度，超出时只返回超限说明
+pub fn respond(used: &std::sync::atomic::AtomicU64, limit: u64, tool: &str, res: Result<String, String>) -> Value {
+    let (text, is_error) = match res {
+        Ok(t) => (t, false),
+        Err(t) => (t, true),
+    };
+    match admit_egress(used, limit, tool, &text) {
+        Ok(()) => json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
+        Err(refused) => json!({ "content": [{ "type": "text", "text": refused }], "isError": true }),
+    }
+}
+
 async fn handle(s: &Session, msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg["method"].as_str().unwrap_or_default();
@@ -643,13 +700,9 @@ async fn handle(s: &Session, msg: &Value) -> Option<Value> {
             let name = msg["params"]["name"].as_str().unwrap_or_default();
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
             eprintln!("[fuheng mcp] {} 调用 {name}", s.user);
-            let res = call(s, name, args).await;
-            Ok(match res.as_ref().map(|t| admit_egress(&s.egress, s.egress_limit, name, t)) {
-                Ok(Err(refused)) => json!({ "content": [{ "type": "text", "text": refused }], "isError": true }),
-                Ok(Ok(())) => json!({ "content": [{ "type": "text", "text": res.as_ref().expect("已成功") }], "isError": false }),
-                // 工具层面的错误返回给模型看，带上能怎么改
-                Err(e) => json!({ "content": [{ "type": "text", "text": format!("出错：{}", brief(e)) }], "isError": true }),
-            })
+            // 工具层面的错误也返回给模型看，带上能怎么改；它同样是流出的内容，一并计入出站额度（G-06）
+            let res = call(s, name, args).await.map_err(|e| format!("出错：{}", brief(&e)));
+            Ok(respond(&s.egress, s.egress_limit, name, res))
         }
         _ if id.is_none() => return None, // 通知不回复
         other => Err(json!({ "code": -32601, "message": format!("不支持的方法 {other}") })),
@@ -714,6 +767,13 @@ mod tests {
         assert_eq!(open, code, "external_harness 不是 deny 的分级");
         assert_eq!(m["external_harness"]["default_egress_bytes_per_session"].as_u64(), Some(DEFAULT_EGRESS_BYTES));
         assert_eq!(m["unresolved_as"].as_str(), Some("personal"), "无法解析的分级按 personal 处理（logs_withheld 依赖这一点）");
+        // diagnose 对事件、容器说明按分级处理，respond 把出错说明计入出站量（G-06）：契约管到的范围不能比这里多
+        let list = |k: &str| -> Vec<String> {
+            m["external_harness"][k].as_sequence().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+        };
+        let handled = ["result", "log", "event_message", "container_message", "error"];
+        assert!(list("applies_to").iter().all(|x| handled.contains(&x.as_str())), "契约新增了要按分级处理的返回内容");
+        assert!(list("egress_counts").iter().all(|x| handled.contains(&x.as_str())), "契约新增了要计入出站量的返回内容");
     }
 
     #[test]
@@ -763,6 +823,50 @@ mod tests {
         assert!(pending_creation(&[plan_with("succeeded")], "App", "guestbook", None, None).is_none());
         let w = pending_creation(&[plan_with("pending_approval")], "App", "guestbook", None, None).unwrap();
         assert!(w.contains("审批页"), "{w}");
+    }
+
+    #[test]
+    fn diagnose_withholds_event_and_container_text_by_class() {
+        let ev: Event = serde_json::from_value(json!({
+            "metadata": { "name": "e1" },
+            "involvedObject": { "kind": "Pod", "name": "web-7d9f-abcde" },
+            "reason": "Unhealthy",
+            "message": "Readiness probe failed: HTTP 500 {\"user\":\"张三\",\"phone\":\"13800000000\"}",
+            "type": "Warning"
+        }))
+        .unwrap();
+        assert_eq!(event_line(&ev, true), "Unhealthy", "受限时不给说明原文");
+        assert!(event_line(&ev, false).contains("13800000000"));
+        let cs: k8s_openapi::api::core::v1::ContainerStatus = serde_json::from_value(json!({
+            "name": "web", "image": "x", "imageID": "", "ready": false, "restartCount": 3,
+            "state": { "waiting": { "reason": "CrashLoopBackOff", "message": "back-off: last output 张三 13800000000" } }
+        }))
+        .unwrap();
+        assert!(!container_line(&cs, true).contains("13800000000") && container_line(&cs, true).contains("CrashLoopBackOff"));
+        assert!(container_line(&cs, false).contains("13800000000"));
+        // 只看这个应用的事件：web 的 Pod 和副本集，不含 web-admin 的
+        let pods = BTreeSet::from(["web-7d9f-abcde".to_string()]);
+        let on = |kind: &str, name: &str| -> Event {
+            serde_json::from_value(json!({ "metadata": { "name": "e" }, "involvedObject": { "kind": kind, "name": name } })).unwrap()
+        };
+        assert!(about_app(&ev, "web", &pods));
+        assert!(about_app(&on("ReplicaSet", "web-7d9f"), "web", &pods));
+        assert!(about_app(&on("App", "web"), "web", &pods));
+        assert!(!about_app(&on("ReplicaSet", "web-admin-55c"), "web", &pods));
+        assert!(!about_app(&on("Pod", "web-admin-55c-xyz"), "web", &pods));
+        assert!(!about_app(&on("App", "web-admin"), "web", &pods));
+    }
+
+    #[test]
+    fn error_responses_count_toward_egress() {
+        let used = std::sync::atomic::AtomicU64::new(0);
+        let r = respond(&used, 100, "diagnose", Err("出错：".to_string() + &"x".repeat(60)));
+        assert_eq!(r["isError"], true);
+        assert!(used.load(std::sync::atomic::Ordering::SeqCst) > 60, "错误说明计入出站额度");
+        let r = respond(&used, 100, "status", Err("y".repeat(60)));
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("已达上限"), "超出后错误说明也不再返回");
+        let r = respond(&used, 1000, "status", Ok("ok".into()));
+        assert_eq!((r["isError"].as_bool(), r["content"][0]["text"].as_str()), (Some(false), Some("ok")));
     }
 
     #[test]

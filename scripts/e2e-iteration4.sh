@@ -135,6 +135,30 @@ for i in $(seq 1 60); do kubectl -n $DEV logs -l fuheng.dev/app=ledger 2>/dev/nu
 out=$(mcp diagnose '{"kind":"App","name":"ledger","project":"shop","env":"dev"}')
 echo "$out" | grep '日志' | sed 's/^/    /'
 check "依赖机密数据的应用：不返回日志内容，只给行数" "grep -q '按平台规则不向外部 AI 助手返回日志内容' <<<\"\$out\" && ! grep -q '6222020000000000' <<<\"\$out\""
+# M1 评审 G-06：告警事件的说明里可能带着应用的输出（如健康检查的响应），与日志按同样的分级处理
+warn_event() {  # 应用名 标记
+  local pod; pod=$(kubectl -n $DEV get pod -l "fuheng.dev/app=$1" -o jsonpath='{.items[0].metadata.name}')
+  local now; now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  kubectl -n $DEV create -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Event
+metadata: { generateName: e2e-g06- }
+involvedObject: { kind: Pod, name: $pod, namespace: $DEV }
+reason: Unhealthy
+message: "Readiness probe failed: HTTP 500 $2"
+type: Warning
+count: 1
+firstTimestamp: "$now"
+lastTimestamp: "$now"
+source: { component: e2e }
+YAML
+}
+warn_event ledger 'acct=6222020000000099'
+warn_event site 'marker-site-g06'
+out=$(mcp diagnose '{"kind":"App","name":"ledger","project":"shop","env":"dev"}')
+check "依赖机密数据的应用：告警事件只给原因，不给说明原文（G-06）" "grep -q '  Unhealthy' <<<\"\$out\" && ! grep -q '6222020000000099' <<<\"\$out\" && grep -q '事件只给原因' <<<\"\$out\""
+out=$(mcp diagnose '{"kind":"App","name":"site","project":"shop","env":"dev"}')
+check "不涉及受限数据的应用：告警事件照常给出说明（G-06）" "grep -q 'Unhealthy：Readiness probe failed: HTTP 500 marker-site-g06' <<<\"\$out\""
 # M1 评审 G-03（H3 第 5 轮 J3）：开发环境里同一计划先去掉依赖、再删有数据的库，也须人确认，不能由策略自动放行
 out=$(mcp plan '{"delete":[{"kind":"App","name":"ledger","project":"shop","env":"dev"},{"kind":"Data","name":"ledger-db","project":"shop","env":"dev"}],"reason":"账务库不用了"}')
 DP=$(grep -oE 'plan-[0-9a-z]{12}' <<<"$out" | head -1)
