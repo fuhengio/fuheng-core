@@ -128,12 +128,35 @@ check "被拒绝的计划没有创建任何对象" "! kubectl -n $NS get data le
 
 step "8. 删除：保留数据"
 $FH delete app orders-api -t acme -p shop -e dev --approve --wait --timeout 300 >/dev/null
+OID1=$(jp $NS data orders-db '{.status.instanceId}')
 $FH delete data orders-db -t acme -p shop -e dev --approve --wait --timeout 300
 for i in $(seq 1 60); do kubectl -n $NS get data orders-db >/dev/null 2>&1 || break; sleep 1; done
 check "Data 删除完成（能力包已释放实例）" "! kubectl -n $NS get data orders-db >/dev/null 2>&1"
 check "库 $DB 仍在（keep_data）" "[ \"\$(admin_sql \"SELECT count(*) FROM pg_database WHERE datname='$DB'\")\" = 1 ]"
 check "账号已禁止登录" "[ \"\$(admin_sql \"SELECT rolcanlogin FROM pg_roles r JOIN pg_database d ON d.datdba = r.oid WHERE d.datname='$DB'\")\" = f ]"
 check "共用集群里的其他库不受影响" "[ \"\$(jp $NS data audit-db '{.status.phase}')\" = Running ]"
+
+step "8b. 已释放实例按实例编号登记，同名再次释放不覆盖（G-02）"
+check "fuheng released 列出 orders-db 的实例 $OID1" "$FH released -t acme | grep orders-db | grep -q -- '$OID1'"
+# 换成独享实例：实例类型不同，不接回，新建一个实例
+orders_db() {
+  printf 'apiVersion: fuheng.dev/v0\nkind: Data\nmetadata: { name: orders-db, tenant: acme, project: shop, env: dev }\nspec:\n  model: relational\n  protocol: postgres\n  data_class: internal\n%s' "$1" \
+    | $FH apply -f - --approve --wait --timeout 300 >/dev/null
+}
+orders_db '  instance: dedicated
+'
+OID2=$(jp $NS data orders-db '{.status.instanceId}')
+check "实例类型不同不接回，新建了实例" "[ -n '$OID2' ] && [ '$OID2' != '$OID1' ] && [ \"\$(jp $NS data orders-db '{.status.phase}')\" = Running ]"
+$FH delete data orders-db -t acme -p shop -e dev --approve --wait --timeout 300 >/dev/null
+for i in $(seq 1 60); do kubectl -n $NS get data orders-db >/dev/null 2>&1 || break; sleep 1; done
+out=$($FH released -t acme); echo "$out" | sed 's/^/    /'
+check "同名第二次释放后两个实例都留有登记" "grep -q -- '$OID1' <<<\"\$out\" && grep -q -- '$OID2' <<<\"\$out\""
+orders_db ''
+for i in $(seq 1 60); do [ "$(jp $NS data orders-db '{.status.phase}')" = Running ] && break; sleep 1; done
+check "按原描述重建接回原实例 $OID1" "[ \"\$(jp $NS data orders-db '{.status.instanceId}')\" = '$OID1' ] && [ \"\$(jp $NS data orders-db '{.status.phase}')\" = Running ]"
+out=$($FH released -t acme)
+check "接回只注销接回的那一个，独享实例的登记还在" "! grep -q -- '$OID1' <<<\"\$out\" && grep -q -- '$OID2' <<<\"\$out\""
+check "原库 $DB 的账号恢复登录" "[ \"\$(admin_sql \"SELECT rolcanlogin FROM pg_roles r JOIN pg_database d ON d.datdba = r.oid WHERE d.datname='$DB'\")\" = t ]"
 
 step "9. 能力包重启后接着工作（操作记录在 ConfigMap 里）"
 kubectl -n fuheng-system rollout restart deploy/pg-hosted >/dev/null
@@ -155,7 +178,7 @@ kubectl top pod -n f-acme --no-headers 2>/dev/null | awk '{print "  共用 Postg
 
 step "清理"
 $FH delete app reports -t acme -p shop -e dev --approve --wait --timeout 300 >/dev/null 2>&1
-for d in reports-db audit-db; do $FH delete data $d -t acme -p shop -e dev --approve --wait --timeout 300 >/dev/null 2>&1; done
+for d in reports-db audit-db orders-db; do $FH delete data $d -t acme -p shop -e dev --approve --wait --timeout 300 >/dev/null 2>&1; done
 echo
 echo "通过 $pass 项，失败 $fail 项"
 [ $fail -eq 0 ]

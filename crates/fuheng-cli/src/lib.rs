@@ -9,6 +9,7 @@ mod credential;
 mod install;
 mod mcp;
 mod plans;
+mod released;
 mod show;
 
 use std::{io::Read, path::PathBuf, process::ExitCode};
@@ -87,6 +88,11 @@ enum Cmd {
     Agent {
         #[command(subcommand)]
         action: AgentCmd,
+    },
+    /// 列出租户全部已释放、保留了数据的实例（删除 Data 后留下的）
+    Released {
+        #[arg(short = 't', long)]
+        tenant: String,
     },
     /// 以 Agent 身份运行 MCP 服务（标准输入输出），供 Claude Code、DeepSeek 的 Harness 等接入
     Mcp {
@@ -500,6 +506,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Agent { action: AgentCmd::List { tenant } } => {
             let client = client().await?;
             agent::list(&client, &tenant).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Released { tenant } => {
+            let client = client().await?;
+            released::list(&client, &tenant).await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Mcp { kubeconfig, console_url } => {

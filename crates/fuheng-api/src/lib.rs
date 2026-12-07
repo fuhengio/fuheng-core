@@ -16,6 +16,7 @@ pub mod keystore;
 pub mod kinds;
 pub mod naming;
 pub mod plan;
+pub mod released;
 pub mod route;
 pub mod schema;
 pub mod status;

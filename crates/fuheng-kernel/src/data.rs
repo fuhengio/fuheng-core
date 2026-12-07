@@ -9,6 +9,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use fuheng_api::released::{self, Released};
 use fuheng_api::{
     Credential, Data, DataStatus, KERNEL_MANAGER, Phase,
     data::{Endpoint, OperationRef},
@@ -24,7 +25,7 @@ use kube::{
     runtime::controller::Action,
 };
 use serde_json::json;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::common::{Ctx, Error, Owner, is_not_found, owner_of, random_secret, short_hash, write_status};
 
@@ -77,27 +78,17 @@ fn instance_id(data: &Data) -> String {
     data.status.as_ref().and_then(|s| s.instance_id.clone()).unwrap_or_else(|| format!("d-{}", data.uid().unwrap_or_default()))
 }
 
-/// 释放（保留数据）后的实例记在 Data 所在命名空间的注解上，键为 released.fuheng.dev/<Data 名>。
-/// 之后重建同名、同模型、同协议、同实例类型的 Data 时接回原实例，数据随之回来。
-const RELEASED_PREFIX: &str = "released.fuheng.dev/";
-
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
-struct Released {
-    instance: String,
-    provider: String,
-    model: String,
-    protocol: String,
-    #[serde(default)]
-    kind: String,
-}
-
+/// 释放（保留数据）后的实例按实例编号登记在 Data 所在命名空间的注解上（契约 K9，见 fuheng_api::released）。
+/// 之后重建同名、同模型、同协议、同实例类型的 Data 时接回其中最近释放的那个，数据随之回来。
 fn released_of(data: &Data, instance: &str, provider: &str) -> Released {
     Released {
+        data: data.name_any(),
         instance: instance.into(),
         provider: provider.into(),
         model: data.spec.model.clone(),
         protocol: data.spec.protocol.clone(),
         kind: data.spec.instance.clone().unwrap_or_default(),
+        released_at: released::now(),
     }
 }
 
@@ -107,25 +98,28 @@ async fn patch_ns_annotation(ctx: &Ctx, ns: &str, key: &str, value: serde_json::
     Ok(())
 }
 
-/// 新建的 Data 若有可接回的已释放实例，返回（实例编号, 能力包）
-async fn adoptable(ctx: &Ctx, data: &Data) -> Result<Option<Released>, Error> {
+/// 新建的 Data 若有可接回的已释放实例，返回（登记键, 登记）
+async fn adoptable(ctx: &Ctx, data: &Data) -> Result<Option<(String, Released)>, Error> {
     let ns = data.namespace().unwrap_or_default();
     let api: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(ctx.client.clone());
     let Some(n) = api.get_opt(&ns).await? else { return Ok(None) };
-    let key = format!("{RELEASED_PREFIX}{}", data.name_any());
-    let Some(r) = n.annotations().get(&key).and_then(|v| serde_json::from_str::<Released>(v).ok()) else { return Ok(None) };
-    let want = released_of(data, &r.instance, &r.provider);
-    if r != want {
-        warn!(data = %data.name_any(), "已释放的同名实例与新描述的模型、协议或实例类型不同，不接回");
+    let all = released::entries(n.annotations());
+    let name = data.name_any();
+    let kind = data.spec.instance.clone().unwrap_or_default();
+    let Some((key, r)) = released::pick(&all, &name, &data.spec.model, &data.spec.protocol, &kind).cloned() else {
+        if all.iter().any(|(_, r)| r.data == name) {
+            // 不是故障：新描述换了模型、协议或实例类型，按新建处理，原实例的登记保留，可用 fuheng released 查看
+            info!(data = %name, "已释放的同名实例与新描述的模型、协议或实例类型不同，不接回");
+        }
         return Ok(None);
-    }
+    };
     // 默认能力包已经换了：按"删除后重建即换到当前默认能力包"的约定新建（H2），不接回旧实例
     let cap = format!("data.{}", data.spec.model);
     let default = ctx.providers.find(&cap, &data.spec.protocol).await?;
     if default.as_ref().map(|f| f.key.as_str()) != Some(r.provider.as_str()) {
         return Ok(None);
     }
-    Ok(Some(r))
+    Ok(Some((key, r)))
 }
 
 /// 契约 L4、K4：失败的操作 retry_safe 与 rollback_safe 都为 false 时冻结实例
@@ -244,7 +238,7 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
     };
     // 新建的对象：先看有没有同名的已释放实例可以接回
     if cur.instance_id.is_none()
-        && let Some(r) = adoptable(&ctx, &data).await?
+        && let Some((key, r)) = adoptable(&ctx, &data).await?
     {
         let st = DataStatus {
             phase: Phase::Progressing,
@@ -256,7 +250,8 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
         };
         write(st).await?;
         let ns = data.namespace().unwrap_or_default();
-        patch_ns_annotation(&ctx, &ns, &format!("{RELEASED_PREFIX}{}", data.name_any()), serde_json::Value::Null).await?;
+        // 只注销接回的这一个，同名的其他登记不动
+        patch_ns_annotation(&ctx, &ns, &key, serde_json::Value::Null).await?;
         return Ok(Action::requeue(Duration::from_millis(500)));
     }
     if let Err(msg) = check_supported(&data) {
@@ -517,7 +512,7 @@ async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<
                 patch_ns_annotation(
                     ctx,
                     &ns,
-                    &format!("{RELEASED_PREFIX}{}", data.name_any()),
+                    &released::key(inst),
                     serde_json::Value::String(serde_json::to_string(&r).unwrap_or_default()),
                 )
                 .await?;
