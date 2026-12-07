@@ -125,12 +125,16 @@ fn resource_of(api_version: &str, kind: &str) -> Result<(ApiResource, bool)> {
         "ServiceAccount" => ("serviceaccounts", true),
         "ClusterRole" => ("clusterroles", false),
         "ClusterRoleBinding" => ("clusterrolebindings", false),
+        "Role" => ("roles", true),
+        "RoleBinding" => ("rolebindings", true),
         "Deployment" => ("deployments", true),
         "Service" => ("services", true),
         "ConfigMap" => ("configmaps", true),
         "NetworkPolicy" => ("networkpolicies", true),
         "ValidatingAdmissionPolicy" => ("validatingadmissionpolicies", false),
         "ValidatingAdmissionPolicyBinding" => ("validatingadmissionpolicybindings", false),
+        "MutatingAdmissionPolicy" => ("mutatingadmissionpolicies", false),
+        "MutatingAdmissionPolicyBinding" => ("mutatingadmissionpolicybindings", false),
         "CustomResourceDefinition" => ("customresourcedefinitions", false),
         other => bail!("清单里有不认识的资源种类 {other}"),
     };
@@ -292,7 +296,7 @@ mod tests {
             resource_of(d[0]["apiVersion"].as_str().unwrap(), d[0]["kind"].as_str().unwrap()).unwrap();
         }
         let k = docs(KERNEL_MANIFEST).unwrap();
-        assert_eq!(k.len(), 9);
+        assert_eq!(k.len(), 11);
         for d in &k {
             resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
         }

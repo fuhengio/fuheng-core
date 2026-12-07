@@ -10,6 +10,7 @@
 pub mod actions;
 pub mod agent;
 pub mod app;
+pub mod audit;
 pub mod data;
 pub mod describe;
 pub mod keystore;

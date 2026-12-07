@@ -77,6 +77,7 @@ kubectl -n $NS scale deploy web --replicas=1 >/dev/null
 for i in $(seq 1 30); do [ "$(jp deploy web '{.spec.replicas}')" = 2 ] && break; sleep 1; done
 check "副本数被绕过计划改成 1：内核补回描述的 2" "[ \"\$(jp deploy web '{.spec.replicas}')\" = 2 ]"
 check "补回记在自愈记录里，并有事件 RecoverReplenish"   "jp app web '{.metadata.annotations.fuheng\.dev/recover-log}' | grep -q recover.replenish_replica && kubectl -n $NS get events --field-selector reason=RecoverReplenish -o name | grep -q ."
+check "补回同时记入审计（G-04）" "$FH audit -t acme --limit 200 | grep recover.replenish_replica | grep -q 'App web'"
 # 模拟一小时内已补过 6 次（上限 6）：再改少时不补，保持现状并转人工
 NOW=$(date +%s)
 LOG=$(python3 -c "import json; print(json.dumps([{'at': $NOW - 60 * i, 'class': 'recover.replenish_replica', 'target': 'web', 'reason': 'e2e'} for i in range(6)]))")
@@ -108,8 +109,9 @@ step "9. 删除 App：工作负载级联清理"
 $FH delete app web -t acme -p shop -e dev --approve --wait --timeout 120
 for i in $(seq 1 60); do kubectl -n $NS get deploy web >/dev/null 2>&1 || break; sleep 1; done
 check "Deployment 与 Service 随 App 删除" "! kubectl -n $NS get deploy web >/dev/null 2>&1 && ! kubectl -n $NS get svc web >/dev/null 2>&1"
-check "内核没有因删除报错（无 NotFound 告警）" "! kubectl -n fuheng-system logs deploy/fuheng-kernel | grep -q -E 'WARN|ERROR'"
-kubectl -n fuheng-system logs deploy/fuheng-kernel | grep -E 'WARN|ERROR' | sed 's/^/    内核告警：/' | head -10
+# 自愈检查里测试者以集群管理员身份直接改注解，属应急写入，内核按规定告警（KN-16），不算报错
+check "内核没有因删除报错（无 NotFound 告警）" "! kubectl -n fuheng-system logs deploy/fuheng-kernel | grep -E 'WARN|ERROR' | grep -qv '应急写入'"
+kubectl -n fuheng-system logs deploy/fuheng-kernel | grep -E 'WARN|ERROR' | grep -v '应急写入' | sed 's/^/    内核告警：/' | head -10
 check "另一个租户的应用不受影响" "[ \"\$(kubectl -n f-globex-shop-dev get app web -o jsonpath='{.status.phase}')\" = Running ]"
 
 step "10. 内核资源占用"

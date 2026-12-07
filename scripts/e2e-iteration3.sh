@@ -162,12 +162,30 @@ kubectl -n fuheng-system rollout status deploy/fuheng-kernel --timeout=120s >/de
 $FH plan wait $PE --timeout 180 >/dev/null
 check "批准后立即重启内核，计划仍执行成功" "[ \"\$(pj $PE '{.status.status}')\" = succeeded ]"
 
+step "11b. 审计记录持久保存，内核重启后接续（G-04）"
+out=$($FH audit -t acme --limit 1000 --verify 2>&1); rc=$?; echo "$out" | tail -4 | sed 's/^/    /'
+check "fuheng audit 核对哈希链通过" "[ $rc -eq 0 ] && grep -q '哈希链完整' <<<\"\$out\""
+check "记下了驳回人：$P1 由 system:admin 驳回" "grep plan.reject <<<\"\$out\" | grep $P1 | grep -q 'human:admin'"
+check "记下了批准人与执行结果：$P2" "grep plan.approve <<<\"\$out\" | grep $P2 | grep -q 'human:admin' && grep plan.execute <<<\"\$out\" | grep $P2 | grep -q succeeded"
+check "内核重启后接着记：$PE 的执行结果在重启后写入，链未断" "grep plan.execute <<<\"\$out\" | grep $PE | grep -q succeeded"
+check "审计存在 fuheng-system 的 ConfigMap 分卷里，不随内核 Pod 消失" "kubectl -n fuheng-system get cm -l fuheng.dev/audit-segment=t.acme -o name | grep -q fuheng-audit-t-acme-"
+
 step "12. 计划列表与日志"
 $FH plan list -t acme | head -20
 KPOD=$(kubectl -n fuheng-system get pod -l app.kubernetes.io/name=fuheng-kernel -o jsonpath='{.items[0].metadata.name}')
 check "内核日志无告警" "! kubectl -n fuheng-system logs $KPOD | grep -E 'WARN|ERROR'"
 pid=$(pgrep -f '^/fuheng-kernel' | head -1)
 [ -n "$pid" ] && echo "  内核进程 PSS $(( $(awk '/^Pss:/ {print $2}' /proc/$pid/smaps_rollup) / 1024 )) MiB"
+
+step "13. 应急写入：集群管理员绕过计划直接改对象，记审计并告警（G-04、KN-16）"
+kubectl -n $PROD annotate app web e2e.fuheng.dev/touch="$(date +%s)" --overwrite >/dev/null
+for i in $(seq 1 30); do $FH audit -t acme --limit 20 | grep emergency.write | grep -q 'App web' && break; sleep 1; done
+out=$($FH audit -t acme --limit 20 --verify 2>&1)
+check "审计里有这次应急写入，写入者为 system:admin" "grep emergency.write <<<\"\$out\" | grep 'App web' | grep -q 'human:admin'"
+check "对象上有告警事件 EmergencyWrite" "kubectl -n $PROD get events --field-selector reason=EmergencyWrite,type=Warning -o name | grep -q ."
+check "内核记完后去掉了标记注解" "[ -z \"\$(kubectl -n $PROD get app web -o jsonpath='{.metadata.annotations.fuheng\.dev/emergency-write}')\" ]"
+check "内核日志里有应急写入告警" "kubectl -n fuheng-system logs $KPOD | grep -q '应急写入'"
+check "加记之后哈希链仍完整" "grep -q '哈希链完整' <<<\"\$out\""
 
 step "清理"
 kubectl delete ns $PROD $DEV --wait=false >/dev/null 2>&1

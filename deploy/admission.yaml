@@ -75,3 +75,37 @@ metadata:
 spec:
   policyName: fuheng-plan-identity
   validationActions: [Deny]
+---
+# 应急写入留痕（契约 KN-16，M1 评审 G-04）：集群管理员绕过计划直接创建或修改对象时，
+# 在对象上打注解 fuheng.dev/emergency-write（"写入者 操作"），内核据此记审计、发告警事件后去掉注解。
+# 内核自己的写入不打。直接删除对象无法打注解，不在此列
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: fuheng-emergency-write
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [fuheng.dev]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [apps, data, jobs, routes, models, policies, agents, credentials]
+  matchConditions:
+    - name: emergency-channel
+      expression: >-
+        request.userInfo.username != 'system:serviceaccount:fuheng-system:fuheng-kernel' &&
+        'system:masters' in request.userInfo.groups
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{metadata: Object.metadata{annotations: {"fuheng.dev/emergency-write": request.userInfo.username + " " + request.operation}}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: fuheng-emergency-write
+spec:
+  policyName: fuheng-emergency-write

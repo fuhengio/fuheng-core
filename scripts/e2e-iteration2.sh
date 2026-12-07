@@ -168,8 +168,9 @@ check "重启后再次协调 audit-db 成功（幂等，未重建）" "[ \"\$(jp
 
 step "10. 日志与资源"
 KPOD=$(kubectl -n fuheng-system get pod -l app.kubernetes.io/name=fuheng-kernel -o jsonpath='{.items[0].metadata.name}')
-# 第 9 步重启能力包时，内核报"调用能力包失败"属预期，其余告警都算失败
-check "内核日志除能力包重启期间外无告警" "! kubectl -n fuheng-system logs $KPOD | grep -E 'WARN|ERROR' | grep -v '调用能力包失败'"
+# 第 9 步重启能力包时，内核报"调用能力包失败"属预期；同一步测试者以集群管理员身份直接改注解，
+# 属应急写入，内核按规定告警（KN-16）。其余告警都算失败
+check "内核日志除能力包重启和应急写入外无告警" "! kubectl -n fuheng-system logs $KPOD | grep -E 'WARN|ERROR' | grep -v -e '调用能力包失败' -e '应急写入'"
 for proc in fuheng-kernel pg-hosted; do
   pid=$(pgrep -f "^/$proc" | head -1)
   [ -n "$pid" ] && echo "  $proc 进程 PSS $(( $(awk '/^Pss:/ {print $2}' /proc/$pid/smaps_rollup) / 1024 )) MiB"

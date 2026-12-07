@@ -4,6 +4,7 @@
 //! 符衡命令行。连接当前 kubeconfig 指向的集群（与 kubectl 相同的查找顺序）。
 
 mod agent;
+mod auditlog;
 mod console;
 mod credential;
 mod install;
@@ -88,6 +89,20 @@ enum Cmd {
     Agent {
         #[command(subcommand)]
         action: AgentCmd,
+    },
+    /// 查看审计记录（计划的提交、批准、执行，自动恢复，应急写入），--verify 核对哈希链
+    Audit {
+        #[arg(short = 't', long)]
+        tenant: Option<String>,
+        /// 查看平台级记录
+        #[arg(long)]
+        platform: bool,
+        /// 显示最近多少条
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// 核对哈希链：发现记录被改动、删除或插入时以非零状态退出
+        #[arg(long)]
+        verify: bool,
     },
     /// 列出租户全部已释放、保留了数据的实例（删除 Data 后留下的）
     Released {
@@ -507,6 +522,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let client = client().await?;
             agent::list(&client, &tenant).await?;
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Audit { tenant, platform, limit, verify } => {
+            auditlog::check_args(&tenant, platform)?;
+            let client = client().await?;
+            let ok = auditlog::show(&client, tenant.as_deref(), limit, verify).await?;
+            Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
         Cmd::Released { tenant } => {
             let client = client().await?;

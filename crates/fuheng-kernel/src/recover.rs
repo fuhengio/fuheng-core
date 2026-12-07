@@ -15,7 +15,7 @@
 //! 进程崩溃后的重启、节点上丢失副本的重建由 K8s 自己完成，这里处理的是它不会处理的两种情况：
 //! 进程还在但一直不就绪（卡死），以及有人绕过计划把副本数改少了。
 
-use fuheng_api::{App, actions::Registry, plan::FROZEN_ANNOTATION};
+use fuheng_api::{App, actions::Registry, labels, plan::FROZEN_ANNOTATION};
 use k8s_openapi::api::{
     apps::v1::Deployment,
     core::v1::{ConfigMap, PersistentVolumeClaim, Pod, Service},
@@ -191,6 +191,21 @@ async fn event(client: &Client, app: &App, warning: bool, reason: &str, action: 
 }
 
 async fn record(client: &Client, app: &App, entry: Entry) -> Result<(), Error> {
+    // 不走计划的恢复动作同样记审计（G-04、契约 SE-06）
+    let l = app.labels();
+    let tenant = l.get(labels::TENANT).cloned();
+    let scope = fuheng_api::audit::Scope {
+        scope: tenant.is_none().then(|| "platform".into()),
+        tenant,
+        project: l.get(labels::PROJECT).cloned(),
+        env: l.get(labels::ENV).cloned(),
+    };
+    let actor = fuheng_api::audit::Actor { kind: "system".into(), id: crate::plan::KERNEL_USER.into(), on_behalf_of: None };
+    let mut r = fuheng_api::audit::Record::new(scope, actor, &format!("recover.{}", entry.class), "succeeded");
+    r.action.class = Some(entry.class.clone());
+    r.object = Some(fuheng_api::audit::ObjectRef { kind: "App".into(), name: app.name_any(), project: l.get(labels::PROJECT).cloned() });
+    r.reason = Some(format!("{}：{}", entry.target, entry.reason));
+    crate::audit::record(r).await;
     let mut log = log_of(app);
     log.push(entry);
     let skip = log.len().saturating_sub(KEEP);

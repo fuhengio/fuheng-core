@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use fuheng_api::{
     App, Data, KERNEL_MANAGER, KindInfo,
     actions::Registry,
+    audit,
     describe::{self, Target},
     kinds, labels,
     naming::{project_namespace, tenant_namespace},
@@ -127,7 +128,72 @@ fn rollback_parent(plan: &Plan) -> Option<String> {
 }
 
 async fn save(ctx: &Ctx, plan: &Plan, st: PlanStatus) -> Result<(), Error> {
-    write_status(&ctx.client, plan, plan.status.as_ref(), &st).await
+    let before = plan.status.as_ref().map(|s| s.state()).unwrap_or("draft");
+    write_status(&ctx.client, plan, plan.status.as_ref(), &st).await?;
+    // 状态每变一次记一条审计（G-04）：谁提交、谁批准或驳回、执行和回滚的结果
+    if st.state() != before {
+        crate::audit::record(plan_record(plan, before, &st)).await;
+    }
+    Ok(())
+}
+
+/// 计划从 before 变到 st 这一步的审计记录
+fn plan_record(plan: &Plan, before: &str, st: &PlanStatus) -> audit::Record {
+    let to_actor = |a: &Actor| audit::Actor { kind: a.kind.clone(), id: a.id.clone(), on_behalf_of: a.on_behalf_of.clone() };
+    let system = audit::Actor { kind: "system".into(), id: KERNEL_USER.into(), on_behalf_of: None };
+    let requester = st.created_by.as_ref().map(to_actor).unwrap_or_else(|| audit::Actor {
+        kind: if plan.spec.requested_by == KERNEL_USER { "system" } else { "human" }.into(),
+        id: plan.spec.requested_by.clone(),
+        on_behalf_of: None,
+    });
+    let now = st.state();
+    let (actor, action, result) = match (before, now) {
+        ("draft", "pending_approval") => (requester, "plan.submit", "queued"),
+        ("draft", "approved") => (requester, "plan.submit", "allowed"),
+        ("draft", "rejected") => (requester, "plan.submit", "denied"),
+        ("draft", "succeeded") => (requester, "plan.submit", "succeeded"),
+        (_, "approved") => {
+            (st.approval.as_ref().and_then(|a| a.approved_by.as_ref()).map(to_actor).unwrap_or(system), "plan.approve", "allowed")
+        }
+        (_, "rejected") => {
+            let by = plan.spec.approval.as_ref().filter(|d| d.decision == "reject").map(|d| audit::Actor {
+                kind: "human".into(),
+                id: d.by.clone(),
+                on_behalf_of: None,
+            });
+            (by.unwrap_or(system), "plan.reject", "denied")
+        }
+        (_, "expired" | "superseded") => (system, "plan.void", "denied"),
+        (_, "executing") => (system, "plan.execute", "allowed"),
+        (_, "succeeded") => (system, "plan.execute", "succeeded"),
+        (_, "failed") => (system, "plan.execute", "failed"),
+        (_, "rolling_back") => (system, "plan.rollback", "queued"),
+        (_, "rolled_back") => (system, "plan.rollback", "succeeded"),
+        (_, "frozen") => (system, "plan.freeze", "failed"),
+        (_, _) => (system, "plan.update", "queued"),
+    };
+    let tenant = st.scope.as_ref().map(|s| s.tenant.clone()).or_else(|| plan.labels().get(labels::TENANT).cloned());
+    let scope = audit::Scope {
+        scope: tenant.is_none().then(|| "platform".into()),
+        tenant,
+        project: st.scope.as_ref().and_then(|s| s.project.clone()),
+        env: st.scope.as_ref().and_then(|s| s.env.clone()),
+    };
+    let mut r = audit::Record::new(scope, actor, action, result);
+    let id = st.id.clone().unwrap_or_else(|| plan.name_any());
+    let mode = st.approval.as_ref().map(|a| a.mode.as_str()).filter(|_| action == "plan.submit" && result == "allowed");
+    let reason = [mode.map(|m| format!("审批方式 {m}，自动批准")), st.message.clone()].into_iter().flatten().collect::<Vec<_>>().join("；");
+    match &st.hash {
+        Some(h) => r.plan = Some(audit::PlanRef { id, hash: h.clone() }),
+        None => r.reason = Some(format!("计划 {id}")),
+    }
+    if !reason.is_empty() {
+        r.reason = Some(match r.reason.take() {
+            Some(p) => format!("{p}：{reason}"),
+            None => reason,
+        });
+    }
+    r
 }
 
 /// 计划无法生成：直接驳回并说明原因
@@ -1080,6 +1146,56 @@ mod tests {
         assert_eq!(rollback_parent(&mk(KERNEL_USER)), Some("plan-x".into()));
         assert_eq!(rollback_parent(&mk("system:serviceaccount:f-acme:agent-harness")), None);
         assert_eq!(rollback_parent(&mk("system:admin")), None);
+    }
+
+    #[test]
+    fn plan_transitions_become_audit_records() {
+        use fuheng_api::plan::{Decision, Scope};
+        let agent =
+            Actor { kind: "agent".into(), id: "system:serviceaccount:f-acme:agent-harness".into(), on_behalf_of: Some("alice".into()) };
+        let mut plan = Plan {
+            metadata: ObjectMeta { name: Some("plan-1".into()), ..Default::default() },
+            spec: PlanSpec { requested_by: agent.id.clone(), ..Default::default() },
+            status: None,
+        };
+        let mut st = PlanStatus {
+            id: Some("plan-1".into()),
+            hash: Some(audit::GENESIS.into()),
+            scope: Some(Scope { tenant: "acme".into(), project: Some("shop".into()), env: Some("prod".into()) }),
+            created_by: Some(agent.clone()),
+            status: Some("pending_approval".into()),
+            ..Default::default()
+        };
+        let r = plan_record(&plan, "draft", &st);
+        assert_eq!((r.action.name.as_str(), r.result.as_str(), r.actor.kind.as_str()), ("plan.submit", "queued", "agent"));
+        assert_eq!(r.actor.on_behalf_of.as_deref(), Some("alice"));
+        assert_eq!((r.scope.tenant.as_deref(), r.scope.env.as_deref()), (Some("acme"), Some("prod")));
+        assert_eq!(r.plan.as_ref().map(|p| p.id.as_str()), Some("plan-1"));
+        // 人批准：记批准人
+        st.status = Some("approved".into());
+        st.approval = Some(Approval {
+            mode: "human".into(),
+            approved_by: Some(Actor { kind: "human".into(), id: "bob".into(), on_behalf_of: None }),
+            ..Default::default()
+        });
+        let r = plan_record(&plan, "pending_approval", &st);
+        assert_eq!((r.action.name.as_str(), r.actor.id.as_str(), r.result.as_str()), ("plan.approve", "bob", "allowed"));
+        // 人驳回：记驳回人和原因
+        plan.spec.approval = Some(Decision { decision: "reject".into(), hash: String::new(), by: "carol".into(), comment: None });
+        st.status = Some("rejected".into());
+        st.message = Some("由 carol 驳回".into());
+        let r = plan_record(&plan, "pending_approval", &st);
+        assert_eq!((r.action.name.as_str(), r.actor.id.as_str(), r.result.as_str()), ("plan.reject", "carol", "denied"));
+        assert_eq!(r.reason.as_deref(), Some("由 carol 驳回"));
+        // 执行失败：内核记
+        st.status = Some("failed".into());
+        let r = plan_record(&plan, "executing", &st);
+        assert_eq!((r.action.name.as_str(), r.actor.kind.as_str(), r.result.as_str()), ("plan.execute", "system", "failed"));
+        // 没生成就被拒绝的计划没有哈希：在原因里写计划编号
+        let refused =
+            PlanStatus { id: Some("plan-1".into()), status: Some("rejected".into()), message: Some("x".into()), ..Default::default() };
+        let r = plan_record(&Plan { status: None, ..plan.clone() }, "draft", &refused);
+        assert!(r.plan.is_none() && r.reason.as_deref() == Some("计划 plan-1：x") && r.scope.scope.as_deref() == Some("platform"));
     }
 
     #[test]

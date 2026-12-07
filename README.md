@@ -54,6 +54,7 @@ dist/fuheng get apps
 | `fuheng status app <名称> -t … -p … -e …` | 查看阶段、就绪副本、访问地址和说明 |
 | `fuheng delete -f <文件>` | 经计划删除对象，其下的工作负载随之清理；删除 Data 时保留数据 |
 | `fuheng released -t <租户>` | 列出删除 Data 后保留了数据的全部实例（按实例编号登记）；重建同名、同模型、同协议、同实例类型的 Data 时接回最近释放的那个 |
+| `fuheng audit -t <租户> [--verify]` | 查看审计记录：计划的提交、批准、驳回、执行结果，自动恢复，集群管理员的应急写入；`--verify` 核对哈希链 |
 | `fuheng credential set <名称> -t <租户>` | 从标准输入逐行录入凭证值（键=值） |
 | `fuheng agent create <名称> -t <租户>` | 给 AI 助手签发 Agent 身份，写出它专用的 kubeconfig |
 | `fuheng mcp --kubeconfig <文件> [--console-url <审批页地址>]` | 以 Agent 身份运行 MCP 服务，供 Claude Code、DeepSeek 的 Harness 等接入。需人确认的计划，AI 会把直达这一项的确认链接发给用户（审批页地址默认 http://127.0.0.1:7788） |

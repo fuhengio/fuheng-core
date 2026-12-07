@@ -8,11 +8,13 @@
 
 mod acme;
 mod app;
+mod audit;
 mod ca;
 mod common;
 mod credential;
 mod data;
 mod deps;
+mod emergency;
 mod plan;
 mod provider;
 mod quota;
@@ -82,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
 
     let client = Client::try_default().await?;
     info!(version = env!("CARGO_PKG_VERSION"), "符衡内核已启动");
+    audit::init(client.clone());
     let ctx = Arc::new(Ctx { client: client.clone(), providers: provider::Providers::new(client.clone()) });
     let managed = || watcher::Config::default().labels(&format!("{}={KERNEL_MANAGER}", labels::MANAGED_BY));
 
@@ -126,6 +129,7 @@ async fn main() -> anyhow::Result<()> {
         .shutdown_on_signal()
         .run(tenancy::reconcile, on_error, ctx.clone())
         .for_each(drain);
+    emergency::watch(client.clone());
     futures::join!(apps, data, creds, plans, routes, tenancy);
     info!("符衡内核已退出");
     Ok(())
