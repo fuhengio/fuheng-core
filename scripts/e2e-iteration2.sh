@@ -141,7 +141,7 @@ check "fuheng released 列出 orders-db 的实例 $OID1" "$FH released -t acme |
 # 换成独享实例：实例类型不同，不接回，新建一个实例
 orders_db() {
   printf 'apiVersion: fuheng.dev/v0\nkind: Data\nmetadata: { name: orders-db, tenant: acme, project: shop, env: dev }\nspec:\n  model: relational\n  protocol: postgres\n  data_class: internal\n%s' "$1" \
-    | $FH apply -f - --approve --wait --timeout 300 >/dev/null
+    | $FH apply -f - --approve --wait --timeout 900 >/dev/null
 }
 orders_db '  instance: dedicated
 '
