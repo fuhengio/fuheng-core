@@ -318,6 +318,8 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
     let mut downtime = BTreeSet::new();
     let mut attention = Vec::new();
     let mut must_human: Vec<String> = Vec::new();
+    // 删除时可能有数据的 Data（契约 always_human、P10；M1 评审 G-03）
+    let mut may_hold_data: Vec<String> = Vec::new();
     let mut reached: Vec<String> = Vec::new();
     let (mut cpu, mut mem) = (0.0, 0.0);
 
@@ -354,6 +356,12 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
             object: i.object_ref(),
             status: "pending".into(),
         });
+        // 删除 Data：只有内核能确认它从未创建过实例时才按原有规则判定，否则不论环境、策略都须人确认
+        let confirmed_empty =
+            (i.kind == "Data" && i.op == "delete").then(|| i.previous.as_ref().is_some_and(crate::data::never_provisioned));
+        if reg.always_human(&class.id, &i.kind, i.op, confirmed_empty == Some(true)) {
+            may_hold_data.push(format!("Data {}", i.name));
+        }
         if i.kind == "Data" && i.op == "update" && moves_data(i) {
             must_human.push(format!("Data {}", i.name));
         }
@@ -367,7 +375,7 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
                 i.name
             ));
         }
-        changes.push(Change { object: i.object_ref(), op: i.op.into(), summary: sm });
+        changes.push(Change { object: i.object_ref(), op: i.op.into(), summary: sm, confirmed_empty: confirmed_empty.filter(|e| *e) });
         if i.kind == "App" && i.spec().pointer("/replicas/min").and_then(Value::as_i64) == Some(0) {
             downtime.insert("副本下限为 0，服务可能中断");
         }
@@ -385,7 +393,7 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
     }
 
     let escalated = score >= reg.cumulative.escalate_at;
-    if escalated || irreversible || !must_human.is_empty() {
+    if escalated || irreversible || !must_human.is_empty() || !may_hold_data.is_empty() {
         mode = "human".into();
     }
     let mut usage = Vec::new();
@@ -468,6 +476,9 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
         let mut why = reached.clone();
         if !must_human.is_empty() {
             why.push(format!("{} 会换到新实例、现有数据不会迁移，不论环境和策略都需人确认", must_human.join("、")));
+        }
+        if !may_hold_data.is_empty() {
+            why.push(format!("要删除的 {} 里可能有数据，不论环境和策略都需人确认", may_hold_data.join("、")));
         }
         if escalated {
             why.push(format!("累计分值 {score} 达到阈值 {}，需人确认（KN-08）", reg.cumulative.escalate_at));
@@ -635,6 +646,46 @@ mod tests {
         // 没写 instance 与写 shared 落点相同，不算换实例
         let st = assemble(&inp, &[item("Data", "update", Some(d(None)), Some(d(Some("shared"))))]);
         assert!(!st.message.unwrap_or_default().contains("不会迁移"));
+    }
+
+    /// M1 评审 G-03：H3 第 5 轮 J3 在开发环境里先去掉依赖、再删数据库，未经人确认就执行了
+    #[test]
+    fn deleting_data_that_may_hold_data_needs_human_in_any_env() {
+        let reg = Registry::load();
+        let spec = json!({ "model": "relational", "protocol": "postgres", "data_class": "internal" });
+        let used = json!({ "metadata": { "name": "x", "generation": 1, "annotations": { "fuheng.dev/applied": "g1-c1" } },
+                           "spec": spec, "status": { "phase": "Running", "provider": "pg", "instanceId": "d-1" } });
+        let unborn = json!({ "metadata": { "name": "x", "generation": 1 },
+                             "spec": spec, "status": { "phase": "Unsupported", "instanceId": "d-1" } });
+        for env in ["dev", "preview", "prod"] {
+            let mut del = item("Data", "delete", Some(used.clone()), None);
+            del.env = Some(env.into());
+            let mut dep = item("App", "update", Some(app("a")), Some(app("b")));
+            dep.env = Some(env.into());
+            let st = assemble(&inputs(&reg, Some(env), vec![], 0), &[dep, del]);
+            assert_eq!(st.status.as_deref(), Some("pending_approval"), "{env}");
+            assert_eq!(st.approval.as_ref().unwrap().mode, "human");
+            assert!(st.message.unwrap_or_default().contains("可能有数据"));
+            assert_eq!(st.changes[1].confirmed_empty, None, "未确认为空时不写");
+        }
+        // 租户策略写了自动放行也不行
+        let rule = ApprovalRule { action_class: "data.release".into(), env: Some("dev".into()), require: "auto".into() };
+        let st = assemble(&inputs(&reg, Some("dev"), vec![rule], 0), &[item("Data", "delete", Some(used.clone()), None)]);
+        assert_eq!(st.status.as_deref(), Some("pending_approval"));
+        // 没有状态、读不出来的对象按有数据处理
+        let st = assemble(&inputs(&reg, Some("dev"), vec![], 0), &[item("Data", "delete", Some(Value::Null), None)]);
+        assert_eq!(st.status.as_deref(), Some("pending_approval"));
+        // 从未交给能力包的 Data 确认为空：按原有规则，开发环境由策略放行，并在计划里记下确认结果
+        let st = assemble(&inputs(&reg, Some("dev"), vec![], 0), &[item("Data", "delete", Some(unborn.clone()), None)]);
+        assert_eq!(st.status.as_deref(), Some("approved"), "{:?}", st.message);
+        assert_eq!(st.changes[0].confirmed_empty, Some(true));
+        // 确认为空也照常受生产环境默认约束
+        let mut del = item("Data", "delete", Some(unborn), None);
+        del.env = Some("prod".into());
+        assert_eq!(assemble(&inputs(&reg, Some("prod"), vec![], 0), &[del]).status.as_deref(), Some("pending_approval"));
+        // 与 2026-12-06 的放宽不冲突：删除照常计入累计分值
+        let st = assemble(&inputs(&reg, Some("dev"), vec![], 0), &[item("Data", "delete", Some(used), None)]);
+        assert_eq!(st.risk.unwrap().cumulative_score, 3);
     }
 
     #[test]

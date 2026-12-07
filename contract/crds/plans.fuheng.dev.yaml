@@ -297,6 +297,9 @@ spec:
                     summary:
                       type: string
                       description: 业务语言的变更说明
+                    confirmedEmpty:
+                      type: boolean
+                      description: 仅用于删除 Data。内核确认该对象从未创建过实例、里面没有数据时写 true；无法确认时不写（P10）
               steps:
                 type: array
                 minItems: 1

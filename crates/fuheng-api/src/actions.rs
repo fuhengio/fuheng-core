@@ -67,6 +67,19 @@ pub struct Registry {
     pub envless_plan_env: String,
     pub policy_default: BTreeMap<String, String>,
     pub cumulative: Cumulative,
+    /// 不论环境、Policy 和累计分值都须人确认的步骤（契约 always_human，P10）
+    #[serde(default)]
+    pub always_human: Vec<AlwaysHuman>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct AlwaysHuman {
+    pub class: String,
+    pub kind: String,
+    pub op: String,
+    /// 例外：confirmed_empty 表示内核确认对象里没有数据时按原有规则判定
+    #[serde(default)]
+    pub unless: Option<String>,
 }
 
 /// 审批方式由松到严
@@ -116,6 +129,13 @@ impl Registry {
         self.policy_default.get(env).cloned().unwrap_or_else(|| "human".into())
     }
 
+    /// 这一步是否必须人确认（契约 always_human，P10）。confirmed_empty 为内核对对象是否为空的确认结果
+    pub fn always_human(&self, class: &str, kind: &str, op: &str, confirmed_empty: bool) -> bool {
+        self.always_human.iter().any(|a| {
+            a.class == class && a.kind == kind && a.op == op && !(a.unless.as_deref() == Some("confirmed_empty") && confirmed_empty)
+        })
+    }
+
     pub fn weight(&self, risk: &str) -> i64 {
         self.cumulative.weights.get(risk).copied().unwrap_or(10)
     }
@@ -139,6 +159,16 @@ mod tests {
         assert_eq!(r.policy_default("dev"), "auto");
         assert_eq!(r.envless_plan_env, "prod");
         assert!(r.weight("high") >= r.cumulative.escalate_at);
+    }
+
+    #[test]
+    fn deleting_data_always_needs_human_unless_confirmed_empty() {
+        let r = Registry::load();
+        assert!(r.always_human("data.release", "Data", "delete", false), "G-03：有数据或无法确认时必须人确认");
+        assert!(!r.always_human("data.release", "Data", "delete", true), "确认为空时按原有规则");
+        assert!(!r.always_human("app.delete", "App", "delete", false));
+        // 累计豁免不包含删除（G-03 与 2026-12-06 的放宽不冲突）
+        assert!(!r.cumulative.exempt(Some("dev"), "delete"));
     }
 
     #[test]

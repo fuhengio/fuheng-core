@@ -128,6 +128,13 @@ for i in $(seq 1 60); do kubectl -n $DEV logs -l fuheng.dev/app=ledger 2>/dev/nu
 out=$(mcp diagnose '{"kind":"App","name":"ledger","project":"shop","env":"dev"}')
 echo "$out" | grep '日志' | sed 's/^/    /'
 check "依赖机密数据的应用：不返回日志内容，只给行数" "grep -q '按平台规则不向外部 AI 助手返回日志内容' <<<\"\$out\" && ! grep -q '6222020000000000' <<<\"\$out\""
+# M1 评审 G-03（H3 第 5 轮 J3）：开发环境里同一计划先去掉依赖、再删有数据的库，也须人确认，不能由策略自动放行
+out=$(mcp plan '{"delete":[{"kind":"App","name":"ledger","project":"shop","env":"dev"},{"kind":"Data","name":"ledger-db","project":"shop","env":"dev"}],"reason":"账务库不用了"}')
+DP=$(grep -oE 'plan-[0-9a-z]{12}' <<<"$out" | head -1)
+echo "$out" | grep -E '计划 plan|审批|下一步' | sed 's/^/    /'
+check "开发环境删除有数据的库：计划等人批准并写明可能有数据，AI 不能代为批准（G-03）" \
+  "[ \"\$(kubectl -n f-demo get plan $DP -o jsonpath='{.status.status}')\" = pending_approval ] && kubectl -n f-demo get plan $DP -o jsonpath='{.status.message}' | grep -q '可能有数据' && grep -q 'AI 不能代为批准' <<<\"\$out\""
+check "库仍在运行，没有被删除" "[ \"\$(kubectl -n $DEV get data.fuheng.dev ledger-db -o jsonpath='{.status.phase}')\" = Running ]"
 
 step "7. 边界"
 out=$(mcp plan "{\"descriptions_file\":\"$EX/other-tenant.yaml\"}")

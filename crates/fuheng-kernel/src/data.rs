@@ -40,6 +40,17 @@ const FAILED: &str = "fuheng.dev/failed";
 const OP_TARGET: &str = "fuheng.dev/op-target";
 const MAX_ATTEMPTS: u32 = 3;
 
+/// 删除前判断 Data 是否确认为空（契约 P10、KN-14）：从未交给能力包，也就从未创建过实例、没有数据。
+/// 只看内核写入的状态与注解。有任何交给过能力包的痕迹（含接回已释放的实例），或者无法判断，都按有数据处理
+pub fn never_provisioned(obj: &serde_json::Value) -> bool {
+    let absent = |v: Option<&serde_json::Value>| v.is_none_or(serde_json::Value::is_null);
+    let st = &obj["status"];
+    let ann = &obj["metadata"]["annotations"];
+    obj.is_object()
+        && ["provider", "endpoint", "operation"].iter().all(|k| absent(st.get(*k)))
+        && [APPLIED, ATTEMPT, FAILED, OP_TARGET, FROZEN_ANNOTATION].iter().all(|k| absent(ann.get(*k)))
+}
+
 /// 迭代 2 的内核与参考能力包还做不到的写法
 pub fn check_supported(data: &Data) -> Result<(), String> {
     let s = &data.spec;
@@ -547,6 +558,25 @@ async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_provisioned_only_without_any_trace() {
+        let unborn = json!({ "metadata": { "name": "db" }, "status": { "phase": "Unsupported", "instanceId": "d-1" } });
+        assert!(never_provisioned(&unborn));
+        assert!(never_provisioned(&json!({ "metadata": { "name": "db" } })), "内核还没处理过");
+        // 交给过能力包、接回过实例、操作进行中、完成过、失败过、冻结：都可能有数据
+        for st in [
+            json!({ "provider": "pg" }),
+            json!({ "endpoint": { "host": "h", "port": 5432 } }),
+            json!({ "operation": { "id": "o", "method": "Install" } }),
+        ] {
+            assert!(!never_provisioned(&json!({ "metadata": {}, "status": st })), "{st}");
+        }
+        for a in [APPLIED, ATTEMPT, FAILED, OP_TARGET, FROZEN_ANNOTATION] {
+            assert!(!never_provisioned(&json!({ "metadata": { "annotations": { a: "x" } } })), "{a}");
+        }
+        assert!(!never_provisioned(&serde_json::Value::Null), "读不出来的按有数据处理");
+    }
 
     #[test]
     fn freeze_only_when_neither_retry_nor_rollback_is_safe() {

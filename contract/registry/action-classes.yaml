@@ -211,6 +211,17 @@ cumulative:
   exempt:
     - { env: dev, op: create }
 
+# 不论环境、Policy 和累计分值，都必须人确认的步骤（plan.schema.yaml P10）。
+# 这些步骤实际生效的审批方式固定为 human：环境默认（policy_default）和 Policy 都不能放行，
+# 无人值守时一律挂起（KN-07），因而不会出现在可以自动执行的动作链里。回滚计划仍按 P9 处理。
+#   unless: confirmed_empty  内核能确认对象里没有数据时，按原有规则判定。确认为空的条件：
+#                            该 Data 从未交给能力包（状态里没有 provider、endpoint、operation，
+#                            也没有内核写过的执行注解），即从未创建过实例。无法确认的一律按有数据处理。
+#                            确认结果由内核写入计划的 changes[].confirmedEmpty，计入哈希
+# 这是安全规则的收紧，来源 M1 里程碑评审 G-03，记录在 README 的"安全规则变更记录"（2026-12-07）。
+always_human:
+  - { class: data.release, op: delete, kind: Data, unless: confirmed_empty }
+
 # 无人值守规则：按动作实际生效的审批方式判定，不按类别名判定。
 # 实际生效的审批方式 = 本表的 approval 与 Policy 要求中较严的一个。
 # 只有实际生效为 auto 的动作可以在无人值守时执行，其余一律挂起排队。

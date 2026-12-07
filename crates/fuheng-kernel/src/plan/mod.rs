@@ -781,6 +781,25 @@ async fn start(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Err
             return Ok(Action::await_change());
         }
     }
+    // 按"确认为空"放行的删除，执行前再确认一次（KN-14）：计划生成后已交给能力包的，可能已经有数据，计划作废
+    for c in st.changes.iter().filter(|c| c.confirmed_empty == Some(true)) {
+        let still_empty = match kind_of(&c.object.kind).and_then(|k| ns_for(&st, k, c.object.project.as_deref()).map(|ns| (k, ns))) {
+            Some((kind, ns)) => match objects(client, &ns, kind).get_opt(&c.object.name).await? {
+                Some(cur) => crate::data::never_provisioned(&serde_json::to_value(cur).unwrap_or_default()),
+                None => true,
+            },
+            None => false,
+        };
+        if !still_empty {
+            st.status = Some("superseded".into());
+            st.message = Some(format!(
+                "{} {} 在计划生成后已开始创建实例，可能已经有数据，删除需人确认；计划作废，请重新提交",
+                c.object.kind, c.object.name
+            ));
+            save(ctx, plan, st).await?;
+            return Ok(Action::await_change());
+        }
+    }
     // 建好涉及的项目命名空间，带上租户、项目、环境标签
     for t in targets_of(&plan.spec).unwrap_or_default() {
         let nss: Api<Namespace> = Api::all(client.clone());

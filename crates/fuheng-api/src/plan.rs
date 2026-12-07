@@ -85,6 +85,9 @@ pub struct Change {
     pub object: ObjectRef,
     pub op: String,
     pub summary: String,
+    /// 仅用于删除 Data：内核确认该对象从未创建过实例、里面没有数据（契约 P10）。无法确认时不写
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_empty: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
