@@ -22,7 +22,7 @@ apiVersion: fuheng.dev/v0
 kind: App
 metadata: { name: guestbook, tenant: hooli, project: PROJECT, env: dev }
 spec:
-  source: { type: image, image: "docker.io/fuheng/guestbook:0.1.0" }
+  source: { type: image, image: "docker.io/fuheng/guestbook:0.1.0-rc.1" }
   ports: [ { name: http, port: 8080 } ]
   health: { path: /healthz }
   dependsOn: [ { kind: Data, name: messages-db }, { kind: Data, name: counter } ]

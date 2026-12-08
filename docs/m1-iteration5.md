@@ -39,7 +39,7 @@
 
 ```bash
 bash scripts/build-kernel-image.sh --no-import && bash scripts/make-bundle.sh
-sudo bash scripts/install.sh --bundle dist/fuheng-0.1.0-linux-amd64.tar.gz
+sudo bash scripts/install.sh --bundle dist/fuheng-0.1.0-rc.1-linux-amd64.tar.gz
 ```
 
 在 AI 助手里查目录 `catalog` 的 `samples`，就能看到示例留言板的镜像和写法。
