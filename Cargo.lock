@@ -825,6 +825,8 @@ dependencies = [
  "fuheng-api",
  "fuheng-proto",
  "futures",
+ "http-body-util",
+ "hyper",
  "hyper-rustls",
  "hyper-util",
  "instant-acme",

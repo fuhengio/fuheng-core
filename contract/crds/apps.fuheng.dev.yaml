@@ -69,6 +69,13 @@ spec:
                     description: 技术栈提示，如 java-spring-boot、go、nextjs
                   image:
                     type: string
+                    description: '镜像引用，可以只写标签（nginx:1.27），也可以带摘要（nginx:1.27@sha256:…）。
+
+                      只写标签时，内核按这个标签运行成功过的摘要固定内容（见 status.schema.yaml 的 app.images）：
+
+                      标签之后被重新指向，不会改变已经运行过的版本，回滚也按摘要恢复。
+
+                      '
                   pullSecret:
                     type: object
                     required:
@@ -319,5 +326,34 @@ spec:
                 type: array
                 items:
                   type: string
+              images:
+                description: '镜像摘要记录：这个应用的每个镜像引用（spec.source.image 的原文）在本平台上运行成功时的实际摘要，最近的在前，最多 10 条。
+
+                  内核按它固定镜像：描述里的引用只有标签、且这里记过该引用时，工作负载一律使用记下的摘要，
+
+                  只改配置、重启、删 Pod 重建、回滚到用过的版本都不会拉到标签被重新指向后的内容。
+
+                  引用本身带摘要的按引用里的摘要。要换成标签的新内容，须改用新标签或写明摘要。
+
+                  '
+                type: array
+                maxItems: 10
+                items:
+                  type: object
+                  required:
+                  - ref
+                  - digest
+                  properties:
+                    ref:
+                      type: string
+                      description: 描述里写的镜像引用原文
+                    digest:
+                      type: string
+                      pattern: ^sha256:[0-9a-f]{64}$
+                      description: 实际运行的内容摘要
+                    firstSeen:
+                      type: string
+                      format: date-time
+                      description: 第一次记下这个摘要的时间
         required:
         - spec

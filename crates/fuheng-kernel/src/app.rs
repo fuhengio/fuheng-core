@@ -20,7 +20,7 @@ use kube::{
 use crate::{
     common::{Ctx, Error, is_not_found, write_status},
     deps::{self, Resolved, env_secret_name},
-    recover, status, workload,
+    image, recover, status, workload,
 };
 
 pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
@@ -35,6 +35,7 @@ pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
         ready_replicas: app.status.as_ref().map(|s| s.ready_replicas).unwrap_or_default(),
         desired_replicas: app.status.as_ref().map(|s| s.desired_replicas).unwrap_or_default(),
         endpoints: app.status.as_ref().map(|s| s.endpoints.clone()).unwrap_or_default(),
+        images: app.status.as_ref().map(|s| s.images.clone()).unwrap_or_default(),
     };
 
     // 描述合法但做不到的写法、未就绪的依赖：都不动已有的工作负载，让上一版继续运行
@@ -53,7 +54,12 @@ pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
             return Ok(Action::await_change());
         }
     };
-    let mut desired = match workload::build(&app, &inj) {
+    // 只写标签的镜像按运行过的摘要固定（KN-18）：标签被重新指向也不影响已经运行过的版本
+    let images = app.status.as_ref().map(|s| s.images.clone()).unwrap_or_default();
+    let mut pinned_app = app.as_ref().clone();
+    let rendered = app.spec.source.image.as_deref().map(|i| image::pinned(i, &images));
+    pinned_app.spec.source.image = rendered.clone();
+    let mut desired = match workload::build(&pinned_app, &inj) {
         Ok(d) => d,
         Err(workload::Unsupported(msg)) => {
             write_status(&ctx.client, app.as_ref(), app.status.as_ref(), &hold(Phase::Unsupported, msg)).await?;
@@ -125,6 +131,14 @@ pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
     let sel = workload::selector(&app).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
     let pod_list = pods.list(&ListParams::default().labels(&sel)).await?;
     let obs = status::observe(desired.replicas, &applied, &pod_list.items);
+    // 这一版运行成功：记下它实际的摘要，以后按摘要固定
+    let mut images = images;
+    if obs.phase == Phase::Running
+        && let (Some(spec_image), Some(rendered)) = (app.spec.source.image.as_deref(), rendered.as_deref())
+        && let Some(d) = image::observed_digest(rendered, &pod_list.items)
+    {
+        images = image::record(&images, spec_image, &d, &k8s_openapi::jiff::Timestamp::now().to_string());
+    }
     // 规则层自愈 recover.restart：就绪过、之后一直未就绪的副本
     if note.is_none() {
         note = recover::restart(&ctx.client, &app, &applied, &pod_list.items, range, now).await?;
@@ -137,6 +151,7 @@ pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
         desired_replicas: desired.replicas,
         endpoints: desired.endpoints,
         observed_generation: app.metadata.generation,
+        images,
     };
     let phase = st.phase;
     write_status(&ctx.client, app.as_ref(), app.status.as_ref(), &st).await?;

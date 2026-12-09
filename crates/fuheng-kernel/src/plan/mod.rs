@@ -355,6 +355,13 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
         }
         let reaches =
             if t.kind.kind == "Credential" && previous.is_some() { credential_users(client, &tenant, &t.name).await? } else { Vec::new() };
+        let mut notes = Vec::new();
+        if t.kind.kind == "App"
+            && let (Some(p), Some(img)) = (&previous, dry["spec"]["source"]["image"].as_str())
+        {
+            let recs: Vec<fuheng_api::app::ImageRecord> = serde_json::from_value(p["status"]["images"].clone()).unwrap_or_default();
+            notes.extend(crate::image::retag_note(img, &recs).await);
+        }
         items.push(Item {
             kind: t.kind.kind.into(),
             name: t.name.clone(),
@@ -364,7 +371,7 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
             desired: Some(t.object.clone()),
             normalized: Some(dry),
             previous,
-            notes: Vec::new(),
+            notes,
             reaches,
         });
     }

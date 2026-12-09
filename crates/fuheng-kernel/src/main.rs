@@ -15,6 +15,7 @@ mod credential;
 mod data;
 mod deps;
 mod emergency;
+mod image;
 mod plan;
 mod provider;
 mod quota;

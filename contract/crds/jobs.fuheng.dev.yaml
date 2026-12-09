@@ -78,6 +78,13 @@ spec:
                     description: 技术栈提示，如 java-spring-boot、go、nextjs
                   image:
                     type: string
+                    description: '镜像引用，可以只写标签（nginx:1.27），也可以带摘要（nginx:1.27@sha256:…）。
+
+                      只写标签时，内核按这个标签运行成功过的摘要固定内容（见 status.schema.yaml 的 app.images）：
+
+                      标签之后被重新指向，不会改变已经运行过的版本，回滚也按摘要恢复。
+
+                      '
                   pullSecret:
                     type: object
                     required:
@@ -191,6 +198,13 @@ spec:
                           description: 技术栈提示，如 java-spring-boot、go、nextjs
                         image:
                           type: string
+                          description: '镜像引用，可以只写标签（nginx:1.27），也可以带摘要（nginx:1.27@sha256:…）。
+
+                            只写标签时，内核按这个标签运行成功过的摘要固定内容（见 status.schema.yaml 的 app.images）：
+
+                            标签之后被重新指向，不会改变已经运行过的版本，回滚也按摘要恢复。
+
+                            '
                         pullSecret:
                           type: object
                           required:

@@ -129,6 +129,18 @@ pub struct AppStatus {
     pub endpoints: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
+    /// 镜像摘要记录：镜像引用原文 → 运行成功时的实际摘要，最近的在前（契约 KN-18）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRecord>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageRecord {
+    pub r#ref: String,
+    pub digest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_seen: Option<String>,
 }
 
 #[cfg(test)]

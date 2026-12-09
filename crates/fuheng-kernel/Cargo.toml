@@ -27,6 +27,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 bytes = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+http-body-util = "0.1"
 time = "0.3"
 serde.workspace = true
 serde_json.workspace = true
