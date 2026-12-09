@@ -9,6 +9,7 @@
 mod acme;
 mod app;
 mod audit;
+mod backup;
 mod ca;
 mod common;
 mod credential;
@@ -98,6 +99,20 @@ async fn main() -> anyhow::Result<()> {
         .for_each(drain);
     let data = Controller::new(Api::<Data>::all(client.clone()), watcher::Config::default())
         .reconcile_all_on(changes::<Credential>(&client))
+        // 请求表里的备份、验证请求立即交给对应的 Data（键 backup.<名>、verify.<名>）
+        .watches(
+            Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()),
+            watcher::Config::default().fields(&format!("metadata.name={}", backup::REQUESTS)),
+            |cm| {
+                let ns = cm.namespace().unwrap_or_default();
+                cm.data
+                    .unwrap_or_default()
+                    .into_keys()
+                    .filter_map(|k| k.split_once('.').map(|(_, n)| n.to_string()))
+                    .map(|n| kube::runtime::reflector::ObjectRef::<Data>::new(&n).within(&ns))
+                    .collect::<Vec<_>>()
+            },
+        )
         .shutdown_on_signal()
         .run(data::reconcile, on_error, ctx.clone())
         .for_each(drain);

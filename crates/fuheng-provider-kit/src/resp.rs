@@ -32,10 +32,15 @@ impl Reply {
 }
 
 pub fn encode(args: &[&str]) -> Vec<u8> {
+    encode_bin(&args.iter().map(|a| a.as_bytes()).collect::<Vec<_>>())
+}
+
+/// 参数可以是任意字节（如 DUMP 的序列化值、二进制键）
+pub fn encode_bin(args: &[&[u8]]) -> Vec<u8> {
     let mut out = format!("*{}\r\n", args.len()).into_bytes();
     for a in args {
         out.extend(format!("${}\r\n", a.len()).as_bytes());
-        out.extend(a.as_bytes());
+        out.extend(*a);
         out.extend(b"\r\n");
     }
     out
@@ -67,6 +72,15 @@ impl Conn {
             read(&mut self.io).await
         };
         tokio::time::timeout(Duration::from_secs(5), fut).await.map_err(|_| "等待应答超时".to_string())?
+    }
+
+    /// 参数为任意字节的调用（值可能较大，时限放宽到 30 秒）
+    pub async fn call_bin(&mut self, args: &[&[u8]]) -> Res<Reply> {
+        let fut = async {
+            self.io.get_mut().write_all(&encode_bin(args)).await.map_err(|e| e.to_string())?;
+            read(&mut self.io).await
+        };
+        tokio::time::timeout(Duration::from_secs(30), fut).await.map_err(|_| "等待应答超时".to_string())?
     }
 
     /// 调用并要求不是错误应答

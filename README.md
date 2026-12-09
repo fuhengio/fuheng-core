@@ -61,6 +61,8 @@ dist/fuheng get apps
 | `fuheng status app <名称> -t … -p … -e …` | 查看阶段、就绪副本、访问地址和说明 |
 | `fuheng delete -f <文件>` | 经计划删除对象，其下的工作负载随之清理；删除 Data 时保留数据 |
 | `fuheng released -t <租户>` | 列出删除 Data 后保留了数据的全部实例（按实例编号登记）；重建同名、同模型、同协议、同实例类型的 Data 时接回最近释放的那个 |
+| `fuheng backup <Data> -t … -p … -e … [--wait]` | 请求全量备份（PostgreSQL、缓存）：内核在对象健康时执行，每个对象每小时最多 2 次；成功后记入 Data 状态的 `backups`。`--verify <备份编号>` 改为验证这个备份能否恢复 |
+| `fuheng backups <Data> -t … -p … -e …` | 列出 Data 的备份与最近一次恢复。恢复：在 Data 描述里写 `restore: { backup: <备份编号> }` 再 `fuheng apply`，归入 `data.restore`，经计划、人确认后执行；新建的 Data 写它即恢复到新实例 |
 | `fuheng audit -t <租户> [--verify]` | 查看审计记录：计划的提交、批准、驳回、执行结果，自动恢复，集群管理员的应急写入；`--verify` 核对哈希链 |
 | `fuheng credential set <名称> -t <租户>` | 从标准输入逐行录入凭证值（键=值） |
 | `fuheng agent create <名称> -t <租户>` | 给 AI 助手签发 Agent 身份，写出它专用的 kubeconfig |

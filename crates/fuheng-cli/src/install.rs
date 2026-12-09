@@ -130,6 +130,7 @@ fn resource_of(api_version: &str, kind: &str) -> Result<(ApiResource, bool)> {
         "Deployment" => ("deployments", true),
         "Service" => ("services", true),
         "ConfigMap" => ("configmaps", true),
+        "PersistentVolumeClaim" => ("persistentvolumeclaims", true),
         "NetworkPolicy" => ("networkpolicies", true),
         "ValidatingAdmissionPolicy" => ("validatingadmissionpolicies", false),
         "ValidatingAdmissionPolicyBinding" => ("validatingadmissionpolicybindings", false),
@@ -296,7 +297,7 @@ mod tests {
             resource_of(d[0]["apiVersion"].as_str().unwrap(), d[0]["kind"].as_str().unwrap()).unwrap();
         }
         let k = docs(KERNEL_MANIFEST).unwrap();
-        assert_eq!(k.len(), 11);
+        assert_eq!(k.len(), 12);
         for d in &k {
             resource_of(d["apiVersion"].as_str().unwrap(), d["kind"].as_str().unwrap()).unwrap();
         }

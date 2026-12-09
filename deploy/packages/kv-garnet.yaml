@@ -87,6 +87,10 @@ spec:
         runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      volumes:
+        - name: backups
+          persistentVolumeClaim:
+            claimName: fuheng-backups
       containers:
         - name: adapter
           image: KV_GARNET_IMAGE
@@ -101,9 +105,17 @@ spec:
           env:
             - name: RUST_LOG
               value: info
+            # 平台备份卷（契约 L12）：备份写到 <BACKUP_ROOT>/<租户>，对外的地址为 <BACKUP_LOCATION>/<租户>
+            - name: BACKUP_LOCATION
+              value: volume://fuheng-system/fuheng-backups
+            - name: BACKUP_ROOT
+              value: /backups
             # 缓存镜像；私有化或离线部署时改为内部镜像仓库的地址
             - name: KV_IMAGE
               value: ghcr.io/microsoft/garnet:2.2.14
+          volumeMounts:
+            - name: backups
+              mountPath: /backups
           resources:
             requests:
               cpu: 10m

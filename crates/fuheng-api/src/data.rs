@@ -29,9 +29,44 @@ pub struct DataSpec {
     pub backup: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub init: Vec<serde_json::Value>,
+    /// 从备份恢复（契约 K11）：与上一版不同即恢复一次
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreSpec>,
     /// 其余字段（targets、scale、profile）原样交给提供者
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct RestoreSpec {
+    /// 备份编号（以 b- 开头），取自同一租户某个 Data 状态里的 backups
+    pub backup: String,
+}
+
+/// 一个备份（契约 status.schema 的 data.backups）
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRecord {
+    pub id: String,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// unknown、passed、failed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<String>,
+}
+
+/// 最近一次按 restore.backup 完成的恢复
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+pub struct Restored {
+    pub backup: String,
+    pub at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
@@ -69,6 +104,11 @@ pub struct DataStatus {
     pub endpoint: Option<Endpoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation: Option<OperationRef>,
+    /// 备份，最近的在前，最多 20 条
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<BackupRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored: Option<Restored>,
 }
 
 #[derive(CustomResource, Deserialize, Serialize, Clone, Debug, PartialEq)]

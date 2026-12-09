@@ -40,6 +40,8 @@ const FAILED: &str = "fuheng.dev/failed";
 /// 进行中的操作是为哪个目标发起的。描述或凭证变了之后，不再等上一版的操作，也不把它的结果算到新版本上
 const OP_TARGET: &str = "fuheng.dev/op-target";
 const MAX_ATTEMPTS: u32 = 3;
+/// 进行中的验证是哪个备份（失败时据此把它标为不可用）
+const VERIFY_OF: &str = "fuheng.dev/verify-of";
 
 /// 删除前判断 Data 是否确认为空（契约 P10、KN-14）：从未交给能力包，也就从未创建过实例、没有数据。
 /// 只看内核写入的状态与注解。有任何交给过能力包的痕迹（含接回已释放的实例），或者无法判断，都按有数据处理
@@ -57,7 +59,7 @@ pub fn check_supported(data: &Data) -> Result<(), String> {
     let s = &data.spec;
     let mut missing = Vec::new();
     if s.backup.is_some() {
-        missing.push("备份（backup）");
+        missing.push("定时备份（backup.schedule）；可用 fuheng backup 手动备份");
     }
     if !s.init.is_empty() {
         missing.push("初始化脚本（init）");
@@ -206,6 +208,8 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
         instance_id: Some(inst.clone()),
         observed_generation: generation,
         provider: cur.provider.clone(),
+        backups: cur.backups.clone(),
+        restored: cur.restored.clone(),
         ..Default::default()
     };
     let write = |st: DataStatus| {
@@ -345,6 +349,39 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
             write(DataStatus { phase: Phase::Progressing, message: Some(msg), operation: cur.operation.clone(), ..base }).await?;
             return Ok(Action::requeue(Duration::from_secs(2)));
         }
+        // 备份、验证是调整类动作：成败都不改变对象的可用状态，只记录结果（契约 K11）
+        if op_ref.method == "Backup" || op_ref.method == "VerifyBackup" {
+            let ok = State::try_from(op.state) == Ok(State::Succeeded);
+            let (backups, msg) = match (op_ref.method.as_str(), ok) {
+                ("Backup", true) => (
+                    crate::backup::push(&cur.backups, &op.outputs, &inst),
+                    format!(
+                        "备份 {} 完成（{} 字节）",
+                        op.outputs.get("backup_id").cloned().unwrap_or_default(),
+                        op.outputs.get("size_bytes").cloned().unwrap_or_default()
+                    ),
+                ),
+                ("Backup", false) => (cur.backups.clone(), format!("备份失败：{}", fuheng_proto::error_text(&op))),
+                (_, true) => {
+                    let id = op.outputs.get("backup_id").cloned().unwrap_or_default();
+                    (
+                        crate::backup::set_verified(&cur.backups, &id, "passed"),
+                        format!("备份 {id} 验证通过：{}", op.outputs.get("detail").cloned().unwrap_or_default()),
+                    )
+                }
+                (_, false) => {
+                    let id = annotation(&data, VERIFY_OF).unwrap_or_default();
+                    let unusable = op.error.as_ref().is_some_and(|e| !e.retryable);
+                    let list = if unusable { crate::backup::set_verified(&cur.backups, &id, "failed") } else { cur.backups.clone() };
+                    (list, format!("备份 {id} 验证未通过：{}", fuheng_proto::error_text(&op)))
+                }
+            };
+            audit_adjust(&data, &owner, if op_ref.method == "Backup" { "backup.create" } else { "backup.verify" }, ok, &msg).await;
+            let st =
+                DataStatus { phase: Phase::Running, message: Some(msg), endpoint: cur.endpoint.clone(), backups, operation: None, ..base };
+            write(st).await?;
+            return Ok(Action::requeue(Duration::from_secs(5)));
+        }
         if State::try_from(op.state) != Ok(State::Succeeded) {
             if needs_freeze(&op) {
                 let mark = format!("provider:{}", op_ref.id);
@@ -387,6 +424,21 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
                 }
             };
         }
+        // 恢复成功：记下恢复了哪个备份，同一个值不再恢复（契约 K11）
+        if op_ref.method == "Restore" {
+            let backup = op.outputs.get("backup_id").cloned().unwrap_or_default();
+            let restored = fuheng_api::data::Restored { backup: backup.clone(), at: released::now(), operation: Some(op_ref.id.clone()) };
+            set_annotations(&ctx, &data, json!({ APPLIED: target, ATTEMPT: null, FAILED: null })).await?;
+            let st = DataStatus {
+                phase: Phase::Running,
+                message: Some(format!("已从备份 {backup} 恢复")),
+                endpoint: cur.endpoint.clone(),
+                restored: Some(restored),
+                ..base
+            };
+            write(st).await?;
+            return Ok(Action::requeue(Duration::from_secs(60)));
+        }
         // Start 成功：可用
         let out = &op.outputs;
         let endpoint = Endpoint {
@@ -394,17 +446,31 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
             port: out.get("port").and_then(|p| p.parse().ok()).unwrap_or_default(),
             database: out.get("database").cloned().unwrap_or_default(),
         };
+        // 描述要求从备份恢复（新建时即恢复到新实例，已有实例即覆盖）：先恢复再算就绪
+        if let Some(b) = crate::backup::pending_restore(&data, &cur) {
+            let cur = DataStatus { endpoint: Some(endpoint), ..cur.clone() };
+            return start_restore(&data, &ctx, &owner, &mut provider, &cur, base, &inst, &b, key("Restore")).await;
+        }
         set_annotations(&ctx, &data, json!({ APPLIED: target, ATTEMPT: null, FAILED: null })).await?;
         write(DataStatus { phase: Phase::Running, endpoint: Some(endpoint), ..base }).await?;
         return Ok(Action::requeue(Duration::from_secs(60)));
     }
 
-    // 2. 当前目标已完成：定期检查健康
+    // 2. 当前目标已完成：先处理备份、验证请求，再定期检查健康
     if annotation(&data, APPLIED).as_deref() == Some(target.as_str()) && cur.endpoint.is_some() {
+        if let Some(a) = adjust(&data, &ctx, &owner, &mut provider, &cur, &base, &inst).await? {
+            return Ok(a);
+        }
         let health = provider.client.health(pb::HealthRequest { instance: Some(pb::InstanceRef { instance_id: inst.clone() }) }).await;
         let st = match health.map(|h| h.into_inner()) {
             Ok(h) => match HStatus::try_from(h.status) {
-                Ok(HStatus::Healthy) => DataStatus { phase: Phase::Running, endpoint: cur.endpoint.clone(), ..base },
+                // 健康时保留上一次调整（备份、验证、恢复）的结果说明，直到下一次调整
+                Ok(HStatus::Healthy) => DataStatus {
+                    phase: Phase::Running,
+                    endpoint: cur.endpoint.clone(),
+                    message: cur.message.clone().filter(|_| cur.phase == Phase::Running),
+                    ..base
+                },
                 // 健康状态不明（如检查超时）不当作故障，保持现状
                 Ok(HStatus::Unknown) | Ok(HStatus::Unspecified) | Err(_) => cur.clone(),
                 Ok(_) => DataStatus {
@@ -458,6 +524,136 @@ pub async fn reconcile(data: Arc<Data>, ctx: Arc<Ctx>) -> Result<Action, Error> 
             Ok(Action::requeue(Duration::from_secs(10)))
         }
     }
+}
+
+/// 发起 Restore：恢复到本实例（契约 L13；新建的 Data 即"恢复到新实例"）
+#[allow(clippy::too_many_arguments)]
+async fn start_restore(
+    data: &Data,
+    ctx: &Ctx,
+    owner: &Owner,
+    provider: &mut crate::provider::Found,
+    cur: &DataStatus,
+    base: DataStatus,
+    inst: &str,
+    backup: &str,
+    key: String,
+) -> Result<Action, Error> {
+    let req = pb::RestoreRequest {
+        context: context(key, owner),
+        instance: Some(pb::InstanceRef { instance_id: inst.to_string() }),
+        backup_id: backup.to_string(),
+        point_in_time: None,
+        target_instance_id: String::new(),
+    };
+    let st = match provider.client.restore(req).await {
+        Ok(op) => DataStatus {
+            phase: Phase::Progressing,
+            message: Some(format!("正在从备份 {backup} 恢复")),
+            operation: Some(OperationRef { id: op.into_inner().id, method: "Restore".into() }),
+            endpoint: cur.endpoint.clone(),
+            ..base
+        },
+        Err(e) => DataStatus {
+            phase: Phase::Progressing,
+            message: Some(format!("能力包 {} 暂不可达，稍后重试：{}", provider.key, e.message())),
+            endpoint: cur.endpoint.clone(),
+            ..base
+        },
+    };
+    write_status(&ctx.client, data, data.status.as_ref(), &st).await?;
+    Ok(Action::requeue(Duration::from_secs(2)))
+}
+
+/// 对象健康时处理调整类请求：还没做的恢复（内核重启等情形）、备份请求、验证请求。没有要做的返回 None
+async fn adjust(
+    data: &Data,
+    ctx: &Ctx,
+    owner: &Owner,
+    provider: &mut crate::provider::Found,
+    cur: &DataStatus,
+    base: &DataStatus,
+    inst: &str,
+) -> Result<Option<Action>, Error> {
+    if let Some(b) = crate::backup::pending_restore(data, cur) {
+        let ps = data.annotations().get(fuheng_api::plan::PLAN_STEP_ANNOTATION).cloned();
+        let key = ps.map(|p| format!("{p}/Restore")).unwrap_or_else(|| format!("noplan/{inst}/restore-{b}/Restore"));
+        return start_restore(data, ctx, owner, provider, cur, base.clone(), inst, &b, key).await.map(Some);
+    }
+    let (want_backup, want_verify) = crate::backup::requests(&ctx.client, data).await?;
+    let write_msg = |msg: String| DataStatus { phase: Phase::Running, message: Some(msg), endpoint: cur.endpoint.clone(), ..base.clone() };
+    if let Some(nonce) = want_backup {
+        crate::backup::take(&ctx.client, data, &crate::backup::backup_key(&data.name_any())).await?;
+        let now = k8s_openapi::jiff::Timestamp::now().as_second();
+        if crate::backup::over_limit(&cur.backups, now) {
+            let msg =
+                format!("备份请求 {nonce} 未执行：每个对象每小时最多备份 {} 次（backup.create 的频率上限）", crate::backup::MAX_PER_HOUR);
+            audit_adjust(data, owner, "backup.create", false, &msg).await;
+            write_status(&ctx.client, data, data.status.as_ref(), &write_msg(msg)).await?;
+            return Ok(Some(Action::requeue(Duration::from_secs(5))));
+        }
+        let req = pb::BackupRequest {
+            context: context(format!("backup/{inst}/{nonce}"), owner),
+            instance: Some(pb::InstanceRef { instance_id: inst.to_string() }),
+            r#type: "full".into(),
+            destination: crate::backup::destination(&owner.tenant),
+        };
+        let st = match provider.client.backup(req).await {
+            Ok(op) => DataStatus {
+                phase: Phase::Running,
+                message: Some("备份进行中".into()),
+                operation: Some(OperationRef { id: op.into_inner().id, method: "Backup".into() }),
+                endpoint: cur.endpoint.clone(),
+                ..base.clone()
+            },
+            Err(e) => write_msg(format!("备份请求 {nonce} 未执行：能力包 {} 不可达：{}", provider.key, e.message())),
+        };
+        write_status(&ctx.client, data, data.status.as_ref(), &st).await?;
+        return Ok(Some(Action::requeue(Duration::from_secs(2))));
+    }
+    if let Some((id, nonce)) = want_verify {
+        crate::backup::take(&ctx.client, data, &crate::backup::verify_key(&data.name_any())).await?;
+        if !cur.backups.iter().any(|b| b.id == id) {
+            let msg = format!("验证请求 {nonce} 未执行：{} 的状态里没有备份 {id}", data.name_any());
+            write_status(&ctx.client, data, data.status.as_ref(), &write_msg(msg)).await?;
+            return Ok(Some(Action::requeue(Duration::from_secs(5))));
+        }
+        set_annotations(ctx, data, json!({ VERIFY_OF: id })).await?;
+        let req = pb::VerifyBackupRequest {
+            context: context(format!("verify/{id}/{nonce}"), owner),
+            backup_id: id.clone(),
+            scratch_instance_id: format!("v{}", short_hash(&nonce, 10)),
+        };
+        let st = match provider.client.verify_backup(req).await {
+            Ok(op) => DataStatus {
+                phase: Phase::Running,
+                message: Some(format!("正在验证备份 {id}")),
+                operation: Some(OperationRef { id: op.into_inner().id, method: "VerifyBackup".into() }),
+                endpoint: cur.endpoint.clone(),
+                ..base.clone()
+            },
+            Err(e) => write_msg(format!("验证请求 {nonce} 未执行：能力包 {} 不可达：{}", provider.key, e.message())),
+        };
+        write_status(&ctx.client, data, data.status.as_ref(), &st).await?;
+        return Ok(Some(Action::requeue(Duration::from_secs(2))));
+    }
+    Ok(None)
+}
+
+/// 调整类动作（备份、验证）的审计记录：发起方是内核，按请求表里的请求执行
+async fn audit_adjust(data: &Data, owner: &Owner, class: &str, ok: bool, reason: &str) {
+    let scope = fuheng_api::audit::Scope {
+        scope: None,
+        tenant: Some(owner.tenant.clone()),
+        project: owner.project.clone(),
+        env: owner.env.clone(),
+    };
+    let actor = fuheng_api::audit::Actor { kind: "system".into(), id: crate::plan::KERNEL_USER.into(), on_behalf_of: None };
+    let mut r = fuheng_api::audit::Record::new(scope, actor, class, if ok { "succeeded" } else { "failed" });
+    r.action.class = Some(class.into());
+    r.object = Some(fuheng_api::audit::ObjectRef { kind: "Data".into(), name: data.name_any(), project: owner.project.clone() });
+    r.reason = Some(reason.to_string());
+    crate::audit::record(r).await;
 }
 
 async fn delete(data: &Data, ctx: &Ctx, cur: &DataStatus, inst: &str) -> Result<Action, Error> {

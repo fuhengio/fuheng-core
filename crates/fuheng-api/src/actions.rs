@@ -37,6 +37,15 @@ pub struct Override {
     pub class: String,
 }
 
+/// 某个字段与上一版不同（新建时为写了这个字段）的变更归入的类别，优先于按操作的表
+#[derive(Deserialize, Clone, Debug)]
+pub struct FieldChange {
+    pub kind: String,
+    /// 点分路径，如 restore.backup
+    pub field: String,
+    pub class: String,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct Cumulative {
     pub window_minutes: i64,
@@ -108,6 +117,27 @@ impl Registry {
         self.classes.iter().find(|c| c.id == id)
     }
 
+    /// 对象变更对应的动作类别：先看字段变化（契约 change_classes.field_changes），再按 class_for。
+    /// previous 为上一版的 spec，新建时为 None
+    pub fn class_for_change(&self, kind: &str, op: &str, previous: Option<&serde_json::Value>, spec: &serde_json::Value) -> &ActionClass {
+        let fields: Vec<FieldChange> =
+            self.change_classes.get("field_changes").and_then(|v| serde_yaml::from_value(v.clone()).ok()).unwrap_or_default();
+        let at = |v: Option<&serde_json::Value>, path: &str| {
+            let p = format!("/{}", path.replace('.', "/"));
+            v.and_then(|v| v.pointer(&p)).filter(|x| !x.is_null()).cloned()
+        };
+        let hit = fields.iter().find(|f| {
+            f.kind == kind && op != "delete" && {
+                let now = at(Some(spec), &f.field);
+                now.is_some() && now != at(previous, &f.field)
+            }
+        });
+        match hit.and_then(|f| self.class(&f.class)) {
+            Some(c) => c,
+            None => self.class_for(kind, op, spec),
+        }
+    }
+
     /// 对象变更对应的动作类别。spec 用于判断覆盖规则（如 network 类型的 Policy）
     pub fn class_for(&self, kind: &str, op: &str, spec: &serde_json::Value) -> &ActionClass {
         let overrides: Vec<Override> =
@@ -155,6 +185,12 @@ mod tests {
         assert_eq!(r.class_for("Job", "create", &json!({})).id, "config.update");
         assert_eq!(r.class_for("Policy", "update", &json!({ "type": "network" })).id, "network.policy_change");
         assert_eq!(r.class_for("Policy", "update", &json!({ "type": "approval" })).id, "config.update");
+        // 恢复按 restore.backup 的变化判定（D-0003）
+        let b = json!({ "restore": { "backup": "b-20261209-120000-0a1b2c3d" } });
+        assert_eq!(r.class_for_change("Data", "update", Some(&json!({})), &b).id, "data.restore");
+        assert_eq!(r.class_for_change("Data", "create", None, &b).id, "data.restore");
+        assert_eq!(r.class_for_change("Data", "update", Some(&b), &b).id, r.class_for("Data", "update", &b).id);
+        assert_eq!(r.class_for_change("Data", "delete", Some(&b), &b).id, "data.release");
         assert_eq!(r.policy_default("prod"), "human");
         assert_eq!(r.policy_default("dev"), "auto");
         assert_eq!(r.envless_plan_env, "prod");

@@ -3,12 +3,13 @@
 
 //! 生命周期接口的托管级实现骨架。
 //!
-//! 实现 Describe、Install、Configure、Start、Stop、Uninstall、Health、GetOperation；
+//! 实现 Describe、Install、Configure、Start、Stop、Uninstall、Health、GetOperation，
+//! 以及全量 Backup、Restore、VerifyBackup（备份的存放与核对见 [`crate::backup`]，引擎相关部分由 [`Engine`] 实现）；
 //! 其余方法按契约 L9 明确返回不支持。会改变状态的方法都是异步（L1）、幂等（L2）、
 //! 同一实例串行（L10），操作记录写入 ConfigMap，重启后续跑（L3）。
 //! 引擎相关的部分（建集群、建账号、健康检查）由各能力包实现 [`Engine`]。
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use fuheng_api::naming::{project_namespace, tenant_namespace};
 use fuheng_proto::v0::{
@@ -20,6 +21,7 @@ use tracing::{info, warn};
 
 use crate::{
     auth::Auth,
+    backup,
     k8s::{read_account, short_hash},
     store::{Admit, Job, OpError, OpRecord, Placement, Store, new_id},
 };
@@ -60,6 +62,22 @@ pub trait Engine: Send + Sync + 'static {
     async fn uninstall(&self, kit: &Kit, p: &Placement, keep_data: bool) -> Result<(), OpError>;
     /// 健康检查，须在几秒内返回
     async fn health(&self, kit: &Kit, p: &Placement) -> Result<(HStatus, String), String>;
+    /// 访问协议（如 postgres、redis），记进备份清单
+    fn protocol(&self) -> &'static str {
+        ""
+    }
+    /// 全量备份：把实例 p 的数据写到 out 文件。备份期间实例照常读写，失败不影响实例（契约 Backup）
+    async fn backup(&self, _kit: &Kit, _op: &str, _p: &Placement, _out: &Path) -> Result<(), OpError> {
+        Err(OpError::new(Code::Unsupported, "这个能力包不支持 Backup"))
+    }
+    /// 把备份内容恢复到实例 p，覆盖其数据：先恢复到旁边的临时位置，成功后一次性替换，失败时原数据不变（契约 L13）
+    async fn restore(&self, _kit: &Kit, _op: &str, _p: &Placement, _file: &Path) -> Result<(), OpError> {
+        Err(OpError::new(Code::Unsupported, "这个能力包不支持 Restore"))
+    }
+    /// 把备份恢复到以 scratch 命名的临时位置（放在来源实例 source 所在的集群里）、检查完整性，并删除临时位置。返回检查结论
+    async fn verify(&self, _kit: &Kit, _op: &str, _source: &Placement, _file: &Path, _scratch: &str) -> Result<String, OpError> {
+        Err(OpError::new(Code::Unsupported, "这个能力包不支持 VerifyBackup"))
+    }
 }
 
 pub struct Provider<E> {
@@ -217,8 +235,55 @@ impl<E: Engine> Provider<E> {
                     Ok(format!("移除实例 {}，{}", job.instance, if job.keep_data { "保留数据" } else { "连同数据" }))
                 }
             },
+            "Backup" => {
+                let p = self.known(&job.instance).await?;
+                owned_by(&p, job)?;
+                let dest = job.spec["destination"].as_str().unwrap_or_default();
+                let dir = backup::destination_dir(dest, &job.tenant)?;
+                Ok(format!("全量备份实例 {} 到 {}", job.instance, dir.display()))
+            }
+            "Restore" => {
+                let (p, m, _) = self.restore_scope(job).await?;
+                Ok(format!("用备份 {}（{}）覆盖实例 {} 所在 {} 的数据", m.id, m.created_at, job.instance, p.database))
+            }
+            "VerifyBackup" => {
+                let (m, _) = self.backup_of(job).await?;
+                Ok(format!("把备份 {}（{}）恢复到临时位置检查后删除", m.id, m.created_at))
+            }
             other => Err(OpError::new(Code::Unsupported, format!("托管级提供者不支持 {other}"))),
         }
+    }
+
+    /// 按编号找备份并核对归属与来源（契约 L12、BK-07），先于读取内容
+    async fn backup_of(&self, job: &Job) -> Result<(backup::Manifest, std::path::PathBuf), OpError> {
+        let id = job.spec["backup_id"].as_str().unwrap_or_default();
+        let (m, dir) = backup::find(id).await?;
+        let d = self.engine.describe();
+        backup::check_owner(&m, &job.tenant, &d.provider, "")?;
+        if m.capability != d.capability {
+            return Err(OpError::new(Code::PreconditionFailed, format!("备份 {id} 属于 {}，不是 {}", m.capability, d.capability)));
+        }
+        Ok((m, dir))
+    }
+
+    /// Restore 的目标实例与备份：目标是 target_instance_id（不为空时）或 instance 本身，都须属于请求租户（契约 L13）
+    async fn restore_scope(&self, job: &Job) -> Result<(Placement, backup::Manifest, std::path::PathBuf), OpError> {
+        if job.spec.get("point_in_time").is_some_and(|v| !v.is_null()) {
+            return Err(OpError::new(Code::Unsupported, "托管级不支持时间点恢复"));
+        }
+        let source = self.known(&job.instance).await?;
+        owned_by(&source, job)?;
+        let target = job.spec["target"].as_str().filter(|t| !t.is_empty()).map(String::from);
+        let p = match &target {
+            Some(t) => {
+                let p = self.known(t).await?;
+                owned_by(&p, &Job { instance: t.clone(), ..job.clone() })?;
+                p
+            }
+            None => source,
+        };
+        let (m, dir) = self.backup_of(job).await?;
+        Ok((p, m, dir))
     }
 
     async fn run(&self, op: &str, job: &Job) -> Result<HashMap<String, String>, OpError> {
@@ -265,6 +330,89 @@ impl<E: Engine> Provider<E> {
                 self.engine.uninstall(kit, &p, job.keep_data).await?;
                 kit.store.set_placement(&job.instance, None).await;
                 Ok(HashMap::from([("kept_data".into(), job.keep_data.to_string())]))
+            }
+            "Backup" => {
+                let p = self.known(&job.instance).await?;
+                owned_by(&p, job)?;
+                let dest = job.spec["destination"].as_str().unwrap_or_default();
+                let dir = backup::destination_dir(dest, &job.tenant)?;
+                tokio::fs::create_dir_all(&dir).await.map_err(|e| OpError::retryable(Code::Unavailable, format!("建备份目录失败：{e}")))?;
+                // 编号记在操作的步骤里：适配器重启后续跑时沿用，不会产生第二个编号
+                let prior =
+                    kit.store.get(op).await.and_then(|o| o.completed_substeps.iter().find_map(|s| s.strip_prefix("id:").map(String::from)));
+                let id = match prior {
+                    Some(id) => id,
+                    None => {
+                        let id = backup::new_id();
+                        kit.step(op, &format!("id:{id}")).await;
+                        id
+                    }
+                };
+                let part = dir.join(format!(".{id}.part"));
+                if let Err(e) = self.engine.backup(kit, op, &p, &part).await {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    return Err(e);
+                }
+                let content = backup::content_path(&dir, &id);
+                tokio::fs::rename(&part, &content)
+                    .await
+                    .map_err(|e| OpError::retryable(Code::Unavailable, format!("保存备份失败：{e}")))?;
+                let (sha256, size) = backup::digest(&content).await?;
+                let d = self.engine.describe();
+                let created = backup::rfc3339(crate::store::unix_now());
+                let m = backup::Manifest {
+                    id: id.clone(),
+                    tenant: job.tenant.clone(),
+                    instance: job.instance.clone(),
+                    provider: d.provider,
+                    engine_version: d.engine_versions.first().cloned().unwrap_or_default(),
+                    capability: d.capability,
+                    protocol: self.engine.protocol().to_string(),
+                    sha256: sha256.clone(),
+                    size_bytes: size,
+                    created_at: created.clone(),
+                    unusable: None,
+                };
+                backup::write_manifest(&dir, &m).await?;
+                kit.step(op, "saved").await;
+                Ok(HashMap::from([
+                    ("backup_id".into(), id),
+                    ("size_bytes".into(), size.to_string()),
+                    ("sha256".into(), sha256),
+                    ("created_at".into(), created),
+                ]))
+            }
+            "Restore" => {
+                let (p, m, dir) = self.restore_scope(job).await?;
+                let file = backup::check_content(&m, &dir).await?;
+                kit.step(op, "checked").await;
+                self.engine.restore(kit, op, &p, &file).await?;
+                Ok(HashMap::from([("backup_id".into(), m.id), ("restored_to".into(), p.database)]))
+            }
+            "VerifyBackup" => {
+                let (mut m, dir) = self.backup_of(job).await?;
+                let file = match backup::check_content(&m, &dir).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        // 内容损坏：备份标为不可用（契约 VerifyBackup 的失败语义）
+                        m.unusable = Some(e.message.clone());
+                        backup::write_manifest(&dir, &m).await?;
+                        return Err(e);
+                    }
+                };
+                let Some(source) = kit.store.placement(&m.instance).await else {
+                    return Err(OpError::new(
+                        Code::PreconditionFailed,
+                        format!("备份 {} 的来源实例 {} 已不存在，无处做验证", m.id, m.instance),
+                    ));
+                };
+                let scratch = job.spec["scratch"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("v{}", short_hash(op, 10)));
+                let detail = self.engine.verify(kit, op, &source, &file, &scratch).await?;
+                Ok(HashMap::from([("backup_id".into(), m.id), ("result".into(), "passed".into()), ("detail".into(), detail)]))
             }
             other => Err(OpError::new(Code::Unsupported, format!("托管级提供者不支持 {other}"))),
         }
@@ -370,16 +518,53 @@ impl<E: Engine> pb::provider_lifecycle_server::ProviderLifecycle for Provider<E>
         self.kit.store.get(&id).await.map(Response::new).ok_or_else(|| Status::not_found(format!("没有操作 {id}")))
     }
 
+    async fn backup(&self, r: Request<pb::BackupRequest>) -> Result<Response<pb::Operation>, Status> {
+        self.auth.check(r.metadata()).await?;
+        let r = r.into_inner();
+        let ctx = match ctx_of(&r.context) {
+            Ok(c) => c,
+            Err(op) => return Ok(Response::new(*op)),
+        };
+        if !r.r#type.is_empty() && r.r#type != "full" {
+            return Ok(Response::new(fuheng_proto::failed(
+                new_id(),
+                Code::Unsupported,
+                format!("托管级只提供全量备份，不支持 {}", r.r#type),
+                false,
+            )));
+        }
+        let mut j = job("Backup", &ctx, &instance_of(&r.instance));
+        j.spec = serde_json::json!({ "destination": r.destination });
+        Ok(Response::new(self.submit(&ctx, j).await))
+    }
+    async fn restore(&self, r: Request<pb::RestoreRequest>) -> Result<Response<pb::Operation>, Status> {
+        self.auth.check(r.metadata()).await?;
+        let r = r.into_inner();
+        let ctx = match ctx_of(&r.context) {
+            Ok(c) => c,
+            Err(op) => return Ok(Response::new(*op)),
+        };
+        let mut j = job("Restore", &ctx, &instance_of(&r.instance));
+        j.spec = serde_json::json!({
+            "backup_id": r.backup_id,
+            "target": r.target_instance_id,
+            "point_in_time": r.point_in_time.map(|t| t.seconds),
+        });
+        Ok(Response::new(self.submit(&ctx, j).await))
+    }
+    async fn verify_backup(&self, r: Request<pb::VerifyBackupRequest>) -> Result<Response<pb::Operation>, Status> {
+        self.auth.check(r.metadata()).await?;
+        let r = r.into_inner();
+        let ctx = match ctx_of(&r.context) {
+            Ok(c) => c,
+            Err(op) => return Ok(Response::new(*op)),
+        };
+        // 不针对某个实例：按备份编号串行
+        let mut j = job("VerifyBackup", &ctx, &format!("verify:{}", r.backup_id));
+        j.spec = serde_json::json!({ "backup_id": r.backup_id, "scratch": r.scratch_instance_id });
+        Ok(Response::new(self.submit(&ctx, j).await))
+    }
     // 以下方法托管级不提供（契约 L9）。async_trait 不展开宏，只能逐个写出
-    async fn backup(&self, _r: Request<pb::BackupRequest>) -> Result<Response<pb::Operation>, Status> {
-        Ok(Response::new(fuheng_proto::unsupported(new_id(), "Backup")))
-    }
-    async fn restore(&self, _r: Request<pb::RestoreRequest>) -> Result<Response<pb::Operation>, Status> {
-        Ok(Response::new(fuheng_proto::unsupported(new_id(), "Restore")))
-    }
-    async fn verify_backup(&self, _r: Request<pb::VerifyBackupRequest>) -> Result<Response<pb::Operation>, Status> {
-        Ok(Response::new(fuheng_proto::unsupported(new_id(), "VerifyBackup")))
-    }
     async fn upgrade(&self, _r: Request<pb::UpgradeRequest>) -> Result<Response<pb::Operation>, Status> {
         Ok(Response::new(fuheng_proto::unsupported(new_id(), "Upgrade")))
     }

@@ -93,6 +93,54 @@ pub async fn drop_db_and_role(admin: &Client, user: &str, database: &str) -> Res
     Ok(())
 }
 
+pub async fn drop_db(admin: &Client, database: &str) -> Result<(), OpError> {
+    admin.batch_execute(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", ident(database))).await?;
+    Ok(())
+}
+
+/// 建一个只对 owner 开放的空库（恢复用的旁路库、验证用的临时库）
+pub async fn create_private_db(admin: &Client, database: &str, owner: &str) -> Result<(), OpError> {
+    admin.batch_execute(&format!("CREATE DATABASE {} OWNER {}", ident(database), ident(owner))).await?;
+    admin.batch_execute(&format!("REVOKE ALL ON DATABASE {} FROM PUBLIC", ident(database))).await?;
+    Ok(())
+}
+
+/// 用恢复好的旁路库 side 替换 database（契约 L13）：先禁止新连接、断开现有连接，改名换下旧库，
+/// 把旁路库改成原名，最后删掉旧库。任一步失败都把名字改回去，原库保持原样
+pub async fn swap_in(admin: &Client, database: &str, side: &str, owner: &str) -> Result<(), OpError> {
+    let old = format!("{}_old", &side[..side.len().min(50)]);
+    let db = ident(database);
+    admin.batch_execute(&format!("ALTER DATABASE {db} ALLOW_CONNECTIONS false")).await?;
+    let reopen = || async {
+        let _ = admin.batch_execute(&format!("ALTER DATABASE {db} ALLOW_CONNECTIONS true")).await;
+    };
+    let kick = admin
+        .execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", &[&database])
+        .await;
+    if let Err(e) = kick {
+        reopen().await;
+        return Err(e.into());
+    }
+    if let Err(e) = admin.batch_execute(&format!("ALTER DATABASE {db} RENAME TO {}", ident(&old))).await {
+        reopen().await;
+        return Err(e.into());
+    }
+    if let Err(e) = admin.batch_execute(&format!("ALTER DATABASE {} RENAME TO {db}", ident(side))).await {
+        let _ = admin.batch_execute(&format!("ALTER DATABASE {} RENAME TO {db}", ident(&old))).await;
+        reopen().await;
+        return Err(e.into());
+    }
+    // 新库已就位：开放给业务账号，旧库删除
+    admin
+        .batch_execute(&format!(
+            "REVOKE ALL ON DATABASE {db} FROM PUBLIC; GRANT ALL ON DATABASE {db} TO {u}; ALTER DATABASE {db} OWNER TO {u}",
+            u = ident(owner)
+        ))
+        .await?;
+    admin.batch_execute(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", ident(&old))).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

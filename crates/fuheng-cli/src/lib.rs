@@ -5,6 +5,7 @@
 
 mod agent;
 mod auditlog;
+mod backup;
 mod console;
 mod credential;
 mod install;
@@ -103,6 +104,25 @@ enum Cmd {
         /// 核对哈希链：发现记录被改动、删除或插入时以非零状态退出
         #[arg(long)]
         verify: bool,
+    },
+    /// 请求备份一个 Data（或用 --verify 验证某个备份），如 fuheng backup orders -t acme -p shop -e prod --wait
+    Backup {
+        name: String,
+        /// 验证这个编号的备份能否恢复，而不是新做一次备份
+        #[arg(long)]
+        verify: Option<String>,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+    },
+    /// 列出一个 Data 的备份
+    Backups {
+        name: String,
+        #[command(flatten)]
+        scope: ScopeArgs,
     },
     /// 列出租户全部已释放、保留了数据的实例（删除 Data 后留下的）
     Released {
@@ -528,6 +548,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let client = client().await?;
             let ok = auditlog::show(&client, tenant.as_deref(), limit, verify).await?;
             Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+        }
+        Cmd::Backup { name, verify, scope, wait, timeout } => {
+            let client = client().await?;
+            let ns = scope.namespace_for(lookup("data")?)?.context("需要用 -t/-p/-e 或 -n 指定 Data 所在位置")?;
+            let ok = backup::request(&client, &ns, &name, verify.as_deref(), wait, timeout).await?;
+            Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+        }
+        Cmd::Backups { name, scope } => {
+            let client = client().await?;
+            let ns = scope.namespace_for(lookup("data")?)?.context("需要用 -t/-p/-e 或 -n 指定 Data 所在位置")?;
+            backup::list(&client, &ns, &name).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Released { tenant } => {
             let client = client().await?;

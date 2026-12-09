@@ -303,6 +303,25 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
                     if ctx.providers.find(&cap, &data.spec.protocol).await?.is_none() {
                         unsupported.push(format!("{}：没有提供 {cap}（协议 {}）的能力包", t.display(), data.spec.protocol));
                     }
+                    // 要恢复的备份须在本租户某个 Data 的状态里、且没被验证判为不可用（契约 L13、KN-19）。
+                    // 已恢复过同一个值的不再检查：那一步不会再执行
+                    if let Some(r) = &data.spec.restore {
+                        let done =
+                            current.as_ref().and_then(|c| c.data["status"]["restored"]["backup"].as_str()).is_some_and(|b| b == r.backup);
+                        if !done {
+                            let lp = kube::api::ListParams::default().labels(&format!("{}={tenant}", labels::TENANT));
+                            let all: BTreeMap<String, fuheng_api::data::DataStatus> = Api::<Data>::all(client.clone())
+                                .list(&lp)
+                                .await?
+                                .items
+                                .into_iter()
+                                .filter_map(|d| Some((format!("{}/{}", d.namespace()?, d.name_any()), d.status?)))
+                                .collect();
+                            if let Err(m) = crate::backup::check_restore_source(&r.backup, &all) {
+                                unsupported.push(format!("{}：{m}", t.display()));
+                            }
+                        }
+                    }
                 }
             }
             "Policy" => {

@@ -2,6 +2,19 @@
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。0.x 阶段不承诺兼容：对象描述、命令行参数和部署清单都可能在次版本之间变化。
 
+## 未发布
+
+### 新增
+
+- 全量备份与恢复（D-0003，契约 K11、L12、L13、KN-19）：`pg-hosted`（`pg_dump` 自定义格式，恢复先进旁路库再原子换入，中途失败原库不变）、`kv-hosted` 与 `kv-garnet`（逐键 DUMP，恢复先装进 db1 再 SWAPDB）支持 Backup、Restore、VerifyBackup。
+- `fuheng backup`、`fuheng backups`；Data 描述的 `restore.backup` 经计划（`data.restore`，须人确认）恢复，同一个值只恢复一次；状态新增 `backups`、`restored`。
+- 备份存放在平台备份卷 `fuheng-system/fuheng-backups`，按租户分目录，租户访问不到（偏离 D-0007，已批准）：只在单节点上，节点损坏会连备份一起丢；对象存储就绪后迁过去。
+
+### 已知限制
+
+- 不支持定时备份（`backup.schedule`）与按时间点恢复（`pointInTime`）。
+- 备份卷是单节点本地卷（RWO），三个能力包共用，只适用于单机安装。
+
 ## 0.1.0-rc.1（预发布版，2026-12-08）
 
 符衡内核 0.1.0 的第一个预发布版，对应开发计划的 M1（核心 MVP）。M1 的开发内容已全部完成；M1 的验证还没有全部完成（见下文"验证状态"），所以先发预发布版，验证补齐后再发 0.1.0。

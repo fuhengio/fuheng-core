@@ -104,9 +104,21 @@ impl Engine for Valkey {
             conformance_level: "hosted".into(),
             engine_versions: vec![cluster::ENGINE_VERSION.into()],
             actions: vec![],
-            supported_methods: ["Describe", "Install", "Configure", "Start", "Stop", "Uninstall", "Health", "GetOperation"]
-                .map(String::from)
-                .to_vec(),
+            supported_methods: [
+                "Describe",
+                "Install",
+                "Configure",
+                "Start",
+                "Stop",
+                "Uninstall",
+                "Health",
+                "GetOperation",
+                "Backup",
+                "Restore",
+                "VerifyBackup",
+            ]
+            .map(String::from)
+            .to_vec(),
             // 缓存一律是独立实例
             default_resources: vec![pb::DefaultResources {
                 placement: "dedicated".into(),
@@ -199,6 +211,28 @@ impl Engine for Valkey {
             return Ok((HStatus::Degraded, "实例已停止（账号禁止登录）".into()));
         }
         Ok((HStatus::Healthy, String::new()))
+    }
+    fn protocol(&self) -> &'static str {
+        "redis"
+    }
+
+    async fn backup(&self, kit: &Kit, op: &str, p: &Placement, out: &std::path::Path) -> Result<(), OpError> {
+        let mut c = admin(kit, p, Duration::from_secs(60)).await?;
+        let n = fuheng_provider_kit::kvdump::backup(&mut c, out).await?;
+        kit.step(op, &format!("dumped:{n}")).await;
+        Ok(())
+    }
+
+    async fn restore(&self, kit: &Kit, op: &str, p: &Placement, file: &std::path::Path) -> Result<(), OpError> {
+        let mut c = admin(kit, p, Duration::from_secs(60)).await?;
+        let n = fuheng_provider_kit::kvdump::restore(&mut c, file).await?;
+        kit.step(op, &format!("swapped:{n}")).await;
+        Ok(())
+    }
+
+    async fn verify(&self, kit: &Kit, _op: &str, source: &Placement, file: &std::path::Path, _scratch: &str) -> Result<String, OpError> {
+        let mut c = admin(kit, source, Duration::from_secs(60)).await?;
+        fuheng_provider_kit::kvdump::verify(&mut c, file, 9).await
     }
 }
 

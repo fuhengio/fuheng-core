@@ -15,6 +15,21 @@ metadata:
   name: fuheng-kernel
   namespace: fuheng-system
 ---
+# 平台备份卷（契约 L12；对象存储就绪前的临时去向，见 D-0007）：只挂在平台命名空间里的数据类能力包上，
+# 租户命名空间访问不到；按租户分目录。本机盘，单节点可用，节点损坏时备份随之丢失
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fuheng-backups
+  namespace: fuheng-system
+  labels:
+    app.kubernetes.io/part-of: fuheng
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
 # 公共证书（ACME）HTTP-01 验证令牌表：键是令牌，值是应答内容。内核写入，入口网关应答
 apiVersion: v1
 kind: ConfigMap
@@ -51,6 +66,14 @@ rules:
     resources: [configmaps]
     resourceNames: [fuheng-acme-challenges]
     verbs: [get, patch]
+  # 备份、验证的请求表（每个项目命名空间一个）：内核建好、取走请求
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [fuheng-requests]
+    verbs: [get, list, watch, patch]
   - apiGroups: [""]
     resources: [namespaces]
     verbs: [get, list, watch, create, patch]
@@ -91,7 +114,7 @@ rules:
     verbs: [get, list]
 ---
 # Agent（接入的 AI 助手）的角色：只在本租户的命名空间里由 RoleBinding 授予。
-# 能查看对象与计划、提交计划、读 Pod 状态和事件；不能直接写对象（准入策略另有限制），不能读 Secret。
+# 能查看对象与计划、提交计划、读 Pod 状态和事件、请求备份；不能直接写对象（准入策略另有限制），不能读 Secret。
 # 日志另由 fuheng-agent-logs 按数据分级授予
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -107,6 +130,11 @@ rules:
   - apiGroups: [""]
     resources: [pods, events]
     verbs: [get, list]
+  # 请求备份、验证（调整类动作 backup.create，频率由内核限制）：只能写请求表
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [fuheng-requests]
+    verbs: [get, patch]
 ---
 # 读日志单独一个角色。日志是业务数据，按路由矩阵 external_harness 一列决定能否给外部 AI：
 # 内核只在环境里的数据都是 public、internal 时才授予（tenancy.rs），有 confidential、personal

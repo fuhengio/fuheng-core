@@ -294,6 +294,15 @@ pub async fn reconcile(ns: Arc<Namespace>, ctx: Arc<Ctx>) -> Result<Action, Erro
     }
     if project.is_some() {
         logs_access(client, &name, &tenant).await?;
+        // 备份、验证的请求表（契约 K11）：预先建好，Agent 只需对这一个表有 get、patch
+        let cm = serde_json::from_value::<k8s_openapi::api::core::v1::ConfigMap>(serde_json::json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": { "name": crate::backup::REQUESTS, "namespace": name, "labels": { labels::MANAGED_BY: KERNEL_MANAGER, labels::TENANT: tenant } }
+        }))
+        .expect("请求表");
+        Api::<k8s_openapi::api::core::v1::ConfigMap>::namespaced(client.clone(), &name)
+            .patch(crate::backup::REQUESTS, &pp, &Patch::Apply(&cm))
+            .await?;
     }
     // 规则变化由 Policy 的监听触发；定期再核对一次，防止被手工改动
     Ok(Action::requeue(Duration::from_secs(600)))

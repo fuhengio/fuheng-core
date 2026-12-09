@@ -157,3 +157,65 @@ pub async fn wait_replacing_stuck<T>(
         }
     }
 }
+
+/// 在 Pod 的容器里执行命令：stdin 取自 input 文件（可无），stdout 写到 output 文件（可无）。
+/// 命令以参数数组传入，不经过 shell 拼接。退出码非 0 时返回带 stderr 末尾的错误
+pub async fn exec_with_files(
+    client: &Client,
+    ns: &str,
+    pod: &str,
+    container: &str,
+    cmd: &[&str],
+    input: Option<&std::path::Path>,
+    output: Option<&std::path::Path>,
+) -> Result<(), OpError> {
+    use kube::api::AttachParams;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let pods: Api<Pod> = Api::namespaced(client.clone(), ns);
+    let ap = AttachParams::default().container(container).stdin(input.is_some()).stdout(output.is_some()).stderr(true);
+    let mut proc = pods.exec(pod, cmd.iter().map(|s| s.to_string()), &ap).await?;
+    let stdin = proc.stdin();
+    let stdout = proc.stdout();
+    let mut stderr = proc.stderr().ok_or_else(|| OpError::new(Code::Internal, "拿不到 stderr"))?;
+    let status = proc.take_status();
+    let feed = async {
+        if let (Some(path), Some(mut w)) = (input, stdin) {
+            let mut f = tokio::fs::File::open(path)
+                .await
+                .map_err(|e| OpError::new(Code::PreconditionFailed, format!("打不开 {}：{e}", path.display())))?;
+            tokio::io::copy(&mut f, &mut w).await.map_err(|e| OpError::retryable(Code::Unavailable, format!("向容器写入失败：{e}")))?;
+            w.shutdown().await.ok();
+        }
+        Ok::<(), OpError>(())
+    };
+    let drain = async {
+        if let (Some(path), Some(mut r)) = (output, stdout) {
+            let mut f = tokio::fs::File::create(path)
+                .await
+                .map_err(|e| OpError::retryable(Code::Unavailable, format!("写 {} 失败：{e}", path.display())))?;
+            tokio::io::copy(&mut r, &mut f).await.map_err(|e| OpError::retryable(Code::Unavailable, format!("从容器读取失败：{e}")))?;
+            f.sync_all().await.map_err(|e| OpError::retryable(Code::Unavailable, format!("写盘失败：{e}")))?;
+        }
+        Ok::<(), OpError>(())
+    };
+    let errs = async {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s).await;
+        s
+    };
+    let (a, b, err_text) = tokio::join!(feed, drain, errs);
+    a?;
+    b?;
+    let st = match status {
+        Some(s) => s.await,
+        None => None,
+    };
+    proc.join().await.ok();
+    let ok = st.as_ref().is_some_and(|s| s.status.as_deref() == Some("Success"));
+    if !ok {
+        let tail: String = err_text.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
+        let why = st.and_then(|s| s.message).unwrap_or_default();
+        return Err(OpError::new(Code::Internal, format!("{} 执行失败：{why} {}", cmd.first().copied().unwrap_or_default(), tail.trim())));
+    }
+    Ok(())
+}

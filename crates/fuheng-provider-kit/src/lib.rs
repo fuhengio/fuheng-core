@@ -5,7 +5,10 @@
 //! 操作登记与续跑、幂等、同一实例串行、生命周期接口的其余方法都在这里。
 
 pub mod auth;
+pub mod backup;
 pub mod k8s;
+#[cfg(feature = "resp")]
+pub mod kvdump;
 pub mod lifecycle;
 #[cfg(feature = "resp")]
 pub mod resp;

@@ -3,7 +3,7 @@
 
 //! PostgreSQL 的托管方式：共用集群里分库，或每个实例一个独立集群。
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 use fuheng_api::naming::{project_namespace, tenant_namespace};
 use fuheng_proto::v0::{self as pb, error::Code, health_response::Status as HStatus};
@@ -55,9 +55,21 @@ impl Engine for Postgres {
             conformance_level: "hosted".into(),
             engine_versions: vec![cluster::ENGINE_VERSION.into()],
             actions: vec![],
-            supported_methods: ["Describe", "Install", "Configure", "Start", "Stop", "Uninstall", "Health", "GetOperation"]
-                .map(String::from)
-                .to_vec(),
+            supported_methods: [
+                "Describe",
+                "Install",
+                "Configure",
+                "Start",
+                "Stop",
+                "Uninstall",
+                "Health",
+                "GetOperation",
+                "Backup",
+                "Restore",
+                "VerifyBackup",
+            ]
+            .map(String::from)
+            .to_vec(),
             default_resources: [("dedicated", cluster::DEDICATED_STORAGE), ("shared", cluster::SHARED_STORAGE)]
                 .map(|(placement, storage)| pb::DefaultResources {
                     placement: placement.into(),
@@ -164,6 +176,84 @@ impl Engine for Postgres {
             Some(false) => Ok((HStatus::Degraded, "实例已停止（账号禁止登录）".to_string())),
             Some(true) => Ok((HStatus::Healthy, String::new())),
         }
+    }
+
+    fn protocol(&self) -> &'static str {
+        "postgres"
+    }
+
+    async fn backup(&self, kit: &Kit, op: &str, p: &Placement, out: &Path) -> Result<(), OpError> {
+        // 在数据库容器里用 pg_dump 导出（本地套接字、postgres 身份），内容经 exec 流回能力包写到备份卷
+        let pod = format!("{}-0", p.cluster);
+        k8s::exec_with_files(
+            &kit.client,
+            &p.namespace,
+            &pod,
+            "postgres",
+            &["pg_dump", "-U", "postgres", "-Fc", "-d", &p.database],
+            None,
+            Some(out),
+        )
+        .await?;
+        kit.step(op, "dumped").await;
+        Ok(())
+    }
+
+    async fn restore(&self, kit: &Kit, op: &str, p: &Placement, file: &Path) -> Result<(), OpError> {
+        let admin = admin(kit, p, Duration::from_secs(60)).await?;
+        let side = format!("{}_r{}", p.database, k8s::short_hash(op, 8));
+        // 上一次在替换中途退出：原库已改名为旧库、新名还没就位，先改回去
+        let exists = |name: String| {
+            let admin = &admin;
+            async move { admin.query_opt("SELECT 1 FROM pg_database WHERE datname = $1", &[&name]).await.map(|r| r.is_some()) }
+        };
+        let old = format!("{side}_old");
+        if !exists(p.database.clone()).await? && exists(old.clone()).await? {
+            admin.batch_execute(&format!("ALTER DATABASE {} RENAME TO {}", sql::ident(&old), sql::ident(&p.database))).await?;
+            admin.batch_execute(&format!("ALTER DATABASE {} ALLOW_CONNECTIONS true", sql::ident(&p.database))).await?;
+        }
+        sql::drop_db(&admin, &side).await?;
+        sql::create_private_db(&admin, &side, &p.username).await?;
+        kit.step(op, "side").await;
+        let pod = format!("{}-0", p.cluster);
+        let cmd = ["pg_restore", "-U", "postgres", "--no-owner", "--no-acl", "--exit-on-error", "--role", &p.username, "-d", &side];
+        if let Err(e) = k8s::exec_with_files(&kit.client, &p.namespace, &pod, "postgres", &cmd, Some(file), None).await {
+            let _ = sql::drop_db(&admin, &side).await;
+            return Err(e);
+        }
+        kit.step(op, "restored-aside").await;
+        sql::swap_in(&admin, &p.database, &side, &p.username).await?;
+        kit.step(op, "swapped").await;
+        Ok(())
+    }
+
+    async fn verify(&self, kit: &Kit, _op: &str, source: &Placement, file: &Path, scratch: &str) -> Result<String, OpError> {
+        let admin = admin(kit, source, Duration::from_secs(60)).await?;
+        let clean: String = scratch.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect::<String>().to_lowercase();
+        let name = format!("fhv_{clean}");
+        sql::drop_db(&admin, &name).await?;
+        sql::create_private_db(&admin, &name, "postgres").await?;
+        let pod = format!("{}-0", source.cluster);
+        let cmd = ["pg_restore", "-U", "postgres", "--no-owner", "--no-acl", "--exit-on-error", "-d", &name];
+        let res = k8s::exec_with_files(&kit.client, &source.namespace, &pod, "postgres", &cmd, Some(file), None).await;
+        let counted = match &res {
+            Ok(()) => {
+                let pw = k8s::admin_password(&kit.client, &source.namespace, &source.cluster).await?;
+                match sql::connect(&source.host(), "postgres", &pw, &name).await {
+                    Ok(c) => c
+                        .query_one("SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')", &[])
+                        .await
+                        .map(|r| r.get::<_, i64>(0))
+                        .map_err(OpError::from),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            Err(_) => Ok(0),
+        };
+        let _ = sql::drop_db(&admin, &name).await;
+        res?;
+        let n = counted?;
+        Ok(format!("恢复到临时库 {name}：{n} 张表，pg_restore 无错误，临时库已删除"))
     }
 }
 

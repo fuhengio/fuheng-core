@@ -87,6 +87,8 @@ pub fn default_timeout_secs(method: &str) -> i64 {
     match method {
         "Install" => 600,
         "Stop" => 120,
+        "Backup" => 7200,
+        "Restore" | "VerifyBackup" => 14400,
         _ => 300,
     }
 }

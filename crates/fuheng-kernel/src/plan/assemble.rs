@@ -324,7 +324,8 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
     let (mut cpu, mut mem) = (0.0, 0.0);
 
     for (n, i) in items.iter().enumerate() {
-        let class = reg.class_for(&i.kind, i.op, &i.spec());
+        let prev_spec = i.previous.as_ref().map(|o| o["spec"].clone());
+        let class = reg.class_for_change(&i.kind, i.op, prev_spec.as_ref(), &i.spec());
         let mut eff = effective_approval(reg, &class.id, &class.approval, &approval_env, &inp.rules);
         // 租户级对象被别的环境在用：按那些环境里最严的判定，不能借计划自己的环境放行
         for (env, who) in i.reaches.iter().filter(|(e, _)| *e != approval_env) {

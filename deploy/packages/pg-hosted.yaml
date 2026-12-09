@@ -28,6 +28,10 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, delete]
+  # 备份与恢复：在数据库容器里执行 pg_dump、pg_restore（契约 Backup、Restore、VerifyBackup）
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create, get]
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
     verbs: [get, list, delete, deletecollection]
@@ -86,6 +90,10 @@ spec:
         runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      volumes:
+        - name: backups
+          persistentVolumeClaim:
+            claimName: fuheng-backups
       containers:
         - name: adapter
           image: PG_HOSTED_IMAGE
@@ -100,9 +108,17 @@ spec:
           env:
             - name: RUST_LOG
               value: info
+            # 平台备份卷（契约 L12）：备份写到 <BACKUP_ROOT>/<租户>，对外的地址为 <BACKUP_LOCATION>/<租户>
+            - name: BACKUP_LOCATION
+              value: volume://fuheng-system/fuheng-backups
+            - name: BACKUP_ROOT
+              value: /backups
             # 数据库镜像；私有化或离线部署时改为内部镜像仓库的地址
             - name: PG_IMAGE
               value: docker.io/library/postgres:17-alpine
+          volumeMounts:
+            - name: backups
+              mountPath: /backups
           resources:
             requests:
               cpu: 10m
