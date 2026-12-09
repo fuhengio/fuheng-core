@@ -31,6 +31,10 @@ use kube::{
 use sha2::{Digest, Sha256};
 
 /// 默认镜像（Valkey，BSD 许可，兼容 Redis 协议）；私有化或离线部署时用环境变量 KV_IMAGE 指向内部镜像仓库
+/// 请求里没写资源时的默认规格；Describe 里按同样的值声明（契约 L11）
+pub const DEFAULT_CPU: &str = "20m";
+pub const DEFAULT_MEMORY: &str = "64Mi";
+pub const DEFAULT_STORAGE: &str = "512Mi";
 pub const IMAGE: &str = "docker.io/valkey/valkey:8-alpine";
 pub const ENGINE_VERSION: &str = "8";
 pub const PORT: i32 = 6379;
@@ -156,9 +160,9 @@ pub async fn current_spec(client: &Client, namespace: &str, name: &str) -> Resul
         namespace: namespace.into(),
         name: name.into(),
         tenant,
-        cpu: get("cpu", "20m"),
-        memory: get("memory", "64Mi"),
-        storage: "512Mi".into(),
+        cpu: get("cpu", DEFAULT_CPU),
+        memory: get("memory", DEFAULT_MEMORY),
+        storage: DEFAULT_STORAGE.into(),
     })
 }
 

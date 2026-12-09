@@ -405,7 +405,19 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
     if envs.len() > 1 {
         return refuse(ctx, plan, format!("一个计划只能涉及一个环境，这里有 {}", envs.into_iter().collect::<Vec<_>>().join("、"))).await;
     }
-    let over = quota_violations(client, &tenant, &items, plan).await?;
+    let over = match quota_violations(client, &ctx.providers, &tenant, &items, plan).await? {
+        Ok(v) => v,
+        Err(why) => {
+            return refuse(
+                ctx,
+                plan,
+                format!(
+                    "无法核对租户 {tenant} 的配额：{why}。请确认能力包在运行，或在描述里写明数据对象的资源（cpu、memory、targets.size）"
+                ),
+            )
+            .await;
+        }
+    };
     if !over.is_empty() {
         return refuse(ctx, plan, format!("超出租户 {tenant} 的配额：{}。请调小资源或副本数，或请租户管理员调整配额", over.join("；")))
             .await;
@@ -484,8 +496,15 @@ pub async fn grant_agents(client: &Client, ns: &str, tenant: &str) -> Result<(),
     Ok(())
 }
 
-/// 按租户的 quota 策略核对这次变更（H3 的"超配额"在计划阶段拦下）
-async fn quota_violations(client: &Client, tenant: &str, items: &[Item], this: &Plan) -> Result<Vec<String>, Error> {
+/// 按租户的 quota 策略核对这次变更（H3 的"超配额"在计划阶段拦下）。
+/// 外层错误是读集群失败；内层 Err 是取不到能力包声明的默认规格（契约 K10），计划应拒绝生成
+async fn quota_violations(
+    client: &Client,
+    providers: &crate::provider::Providers,
+    tenant: &str,
+    items: &[Item],
+    this: &Plan,
+) -> Result<Result<Vec<String>, String>, Error> {
     use std::collections::BTreeMap;
     let selector = ListParams::default().labels(&format!("{}={tenant}", labels::TENANT));
     let key_of = |i: &Item| {
@@ -506,13 +525,19 @@ async fn quota_violations(client: &Client, tenant: &str, items: &[Item], this: &
     }
     let limits = crate::quota::merge_limits(policies.values());
     if limits.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Ok(Vec::new()));
     }
     let mut before = BTreeMap::new();
+    // 已经交给过提供者的 Data：实例绑定在创建它的能力包上（K8），按它的声明估算
+    let mut recorded: BTreeMap<(String, String, String), String> = BTreeMap::new();
     for kind in ["App", "Data"] {
         let k = kind_of(kind).expect("种类");
         for o in Api::<DynamicObject>::all_with(client.clone(), &ar(k)).list(&selector).await?.items {
-            before.insert((kind.to_string(), o.namespace().unwrap_or_default(), o.name_any()), o.data["spec"].clone());
+            let key = (kind.to_string(), o.namespace().unwrap_or_default(), o.name_any());
+            if let Some(p) = o.data["status"]["provider"].as_str().filter(|p| !p.is_empty()) {
+                recorded.insert(key.clone(), p.to_string());
+            }
+            before.insert(key, o.data["spec"].clone());
         }
     }
     // 同租户里还没执行完的计划（待批准、已批准、执行中）视同已经生效：
@@ -549,7 +574,31 @@ async fn quota_violations(client: &Client, tenant: &str, items: &[Item], this: &
             None => after.remove(&key),
         };
     }
-    Ok(crate::quota::violations(crate::quota::tenant_usage(&before), crate::quota::tenant_usage(&after), limits))
+    // 用到默认规格的 Data，按"创建它的能力包"或"新建时的默认能力包"查声明，每个能力包只问一次
+    let provider_of = |key: &(String, String, String), spec: &Value| {
+        recorded.get(key).cloned().unwrap_or_else(|| {
+            format!("data.{}.{}", spec["model"].as_str().unwrap_or_default(), spec["protocol"].as_str().unwrap_or_default())
+        })
+    };
+    let mut declared: BTreeMap<String, Result<(String, crate::provider::Declared), String>> = BTreeMap::new();
+    for (key, spec) in before.iter().chain(after.iter()) {
+        if key.0 == "Data"
+            && crate::quota::needs_defaults(spec)
+            && let std::collections::btree_map::Entry::Vacant(slot) = declared.entry(provider_of(key, spec))
+        {
+            let d = providers.declared(slot.key()).await;
+            slot.insert(d);
+        }
+    }
+    let default_of = |key: &(String, String, String), spec: &Value, placement: crate::quota::Placement| {
+        let name = provider_of(key, spec);
+        let (pkg, d) = declared.get(&name).cloned().unwrap_or_else(|| Err(format!("没有查 {name} 的默认规格")))?;
+        d.get(placement.as_str())
+            .copied()
+            .ok_or_else(|| format!("能力包 {pkg} 没有声明 {} 实例的默认规格（{} 要用）", placement.as_str(), key.2))
+    };
+    let usage = crate::quota::tenant_usage(&before, default_of).and_then(|b| Ok((b, crate::quota::tenant_usage(&after, default_of)?)));
+    Ok(usage.map(|(b, a)| crate::quota::violations(b, a, limits)))
 }
 
 /// 资源请求写成 0（如 cpu: "0"、memory: "0Mi"）：等于不保证任何资源，又会被当成"写了值"而不补默认值

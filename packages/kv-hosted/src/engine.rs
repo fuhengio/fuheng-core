@@ -37,9 +37,14 @@ fn spec_of(job: &Job, p: &Placement) -> ClusterSpec {
         namespace: p.namespace.clone(),
         name: p.cluster.clone(),
         tenant: job.tenant.clone(),
-        cpu: res("cpu", "20m"),
-        memory: res("memory", "64Mi"),
-        storage: job.spec.pointer("/targets/size").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| res("storage", "512Mi")),
+        cpu: res("cpu", cluster::DEFAULT_CPU),
+        memory: res("memory", cluster::DEFAULT_MEMORY),
+        storage: job
+            .spec
+            .pointer("/targets/size")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| res("storage", cluster::DEFAULT_STORAGE)),
     }
 }
 
@@ -102,6 +107,13 @@ impl Engine for Valkey {
             supported_methods: ["Describe", "Install", "Configure", "Start", "Stop", "Uninstall", "Health", "GetOperation"]
                 .map(String::from)
                 .to_vec(),
+            // 缓存一律是独立实例
+            default_resources: vec![pb::DefaultResources {
+                placement: "dedicated".into(),
+                cpu: cluster::DEFAULT_CPU.into(),
+                memory: cluster::DEFAULT_MEMORY.into(),
+                storage: cluster::DEFAULT_STORAGE.into(),
+            }],
         }
     }
 

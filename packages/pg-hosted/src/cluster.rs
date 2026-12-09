@@ -31,6 +31,11 @@ use kube::{
 use fuheng_provider_kit::{OpError, k8s};
 
 /// 默认的 PostgreSQL 镜像；私有化或离线部署时用环境变量 PG_IMAGE 指向内部镜像仓库
+/// 请求里没写资源时的默认规格；Describe 里按同样的值声明（契约 L11）。CPU、内存两类实例相同，数据盘不同
+pub const DEFAULT_CPU: &str = "50m";
+pub const DEFAULT_MEMORY: &str = "256Mi";
+pub const DEDICATED_STORAGE: &str = "1Gi";
+pub const SHARED_STORAGE: &str = "2Gi";
 pub const IMAGE: &str = "docker.io/library/postgres:17-alpine";
 
 pub fn image() -> String {
@@ -86,8 +91,8 @@ pub async fn ensure(client: &Client, c: &ClusterSpec) -> Result<String, OpError>
     };
     Api::<Service>::namespaced(client.clone(), &c.namespace).patch(&c.name, &pp, &Patch::Apply(&svc)).await?;
 
-    let mut requests = BTreeMap::from([("cpu".to_string(), Quantity(c.cpu.clone().unwrap_or_else(|| "50m".into())))]);
-    let memory = c.memory.clone().unwrap_or_else(|| "256Mi".into());
+    let mut requests = BTreeMap::from([("cpu".to_string(), Quantity(c.cpu.clone().unwrap_or_else(|| DEFAULT_CPU.into())))]);
+    let memory = c.memory.clone().unwrap_or_else(|| DEFAULT_MEMORY.into());
     requests.insert("memory".into(), Quantity(memory.clone()));
     let probe = Probe {
         exec: Some(ExecAction {

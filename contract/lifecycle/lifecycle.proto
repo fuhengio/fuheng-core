@@ -148,6 +148,18 @@ message DescribeResponse {
   repeated string engine_versions = 5;
   repeated ActionDescriptor actions = 6;
   repeated string supported_methods = 7;
+  // 请求里没写资源时，提供者给新实例的默认规格（见 semantics.md 的 L11、K10）。
+  // 数据类提供者必须声明；每种实例类型（placement）一条。内核在计划阶段按它估算配额。
+  repeated DefaultResources default_resources = 8;
+}
+
+// 一种实例类型的默认规格。数量的写法与 K8s 相同（"50m"、"256Mi"、"2Gi"）。
+message DefaultResources {
+  // dedicated：独立实例；shared：共用集群（一个租户同一协议的共用集群只计一次）
+  string placement = 1;
+  string cpu = 2;
+  string memory = 3;
+  string storage = 4;
 }
 
 message ActionDescriptor {

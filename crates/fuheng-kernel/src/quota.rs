@@ -6,8 +6,11 @@
 //! 估算口径（与命名空间里的 LimitRange 默认值一致，保证"计划时算的"和"运行时占的"同一把尺子）：
 //! - App：每个副本的资源请求乘副本上限（区间内的自动扩缩不另走计划，所以按上限占额度）；
 //!   没写资源时取默认请求。
-//! - Data 独立实例：资源请求（没写取默认）加数据盘（targets.size，没写取默认）。
-//! - Data 共用集群：库本身不单独占资源；同一协议的共用集群按一个独立实例的默认值计一次。
+//! - Data 独立实例：资源请求加数据盘（targets.size）；没写的项取提供者在 Describe 里声明的独立实例默认规格。
+//! - Data 共用集群：库本身不单独占资源；同一协议的共用集群按提供者声明的共用集群默认规格计一次。
+//!
+//! 数据实例的默认规格不写死在内核里（契约 K10）：由调用方按"将要创建或已经创建它的提供者"查好声明再传进来，
+//! 取不到声明时返回错误，计划拒绝生成。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,14 +23,6 @@ pub const DEFAULT_MEMORY: &str = "128Mi";
 pub const DEFAULT_MEMORY_LIMIT: &str = "256Mi";
 /// 容器的 CPU 上限（千分之一核）：请求不到 1 核的容器最多用 1 核，一个容器压不满整台小机器
 pub const DEFAULT_CPU_LIMIT_M: i64 = 1000;
-/// 数据实例的默认规格（参考能力包的默认值取同样的数）
-pub const DATA_DEFAULT_CPU: &str = "50m";
-pub const DATA_DEFAULT_MEMORY: &str = "256Mi";
-pub const DATA_DEFAULT_STORAGE: &str = "2Gi";
-/// 缓存（kv）一律是独立的小实例，默认规格与缓存参考能力包一致
-pub const KV_DEFAULT_CPU: &str = "20m";
-pub const KV_DEFAULT_MEMORY: &str = "64Mi";
-pub const KV_DEFAULT_STORAGE: &str = "512Mi";
 
 /// 资源用量：CPU 以千分之一核计，内存和存储以 MiB 计
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,46 +100,80 @@ pub fn app_usage(spec: &Value) -> Usage {
     }
 }
 
-fn is_kv(spec: &Value) -> bool {
-    spec["model"].as_str() == Some("kv")
+/// 数据实例的类型，与契约 DefaultResources.placement 对应
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Dedicated,
+    Shared,
 }
 
-fn dedicated(spec: &Value) -> bool {
-    is_kv(spec) || spec["instance"].as_str() == Some("dedicated") || spec.get("engine").is_some_and(|e| !e.is_null())
-}
-
-/// 一个独立数据实例占用的额度
-pub fn data_instance_usage(spec: &Value) -> Usage {
-    let (cpu, mem, disk) = if is_kv(spec) {
-        (KV_DEFAULT_CPU, KV_DEFAULT_MEMORY, KV_DEFAULT_STORAGE)
-    } else {
-        (DATA_DEFAULT_CPU, DATA_DEFAULT_MEMORY, DATA_DEFAULT_STORAGE)
-    };
-    Usage {
-        cpu_m: amount(spec, &["resources", "cpu"], cpu, millicores),
-        memory_mi: amount(spec, &["resources", "memory"], mem, mebibytes),
-        storage_mi: amount(spec, &["targets", "size"], disk, mebibytes),
+impl Placement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Placement::Dedicated => "dedicated",
+            Placement::Shared => "shared",
+        }
     }
 }
 
-/// 租户里全部 App 与 Data 的合计。objects 的键用来去重（种类、命名空间、名称），值是 spec
-pub fn tenant_usage(objects: &BTreeMap<(String, String, String), Value>) -> Usage {
+/// 这个 Data 会落成独立实例还是共用集群里的一个库
+pub fn placement(spec: &Value) -> Placement {
+    let dedicated = spec["model"].as_str() == Some("kv")
+        || spec["instance"].as_str() == Some("dedicated")
+        || spec.get("engine").is_some_and(|e| !e.is_null());
+    if dedicated { Placement::Dedicated } else { Placement::Shared }
+}
+
+/// 一个 Data 是否需要提供者声明的默认规格才能估算：共用集群总要；独立实例只在有项没写时要
+pub fn needs_defaults(spec: &Value) -> bool {
+    placement(spec) == Placement::Shared
+        || get(spec, &["resources", "cpu"]).is_none()
+        || get(spec, &["resources", "memory"]).is_none()
+        || get(spec, &["targets", "size"]).is_none()
+}
+
+/// 一个独立数据实例占用的额度：写了的项按描述，没写的项按提供者声明的默认规格
+pub fn data_instance_usage(spec: &Value, default: Usage) -> Usage {
+    let or = |path: &[&str], parse: fn(&str) -> Option<i64>, d: i64| get(spec, path).and_then(|s| parse(&s)).unwrap_or(d);
+    Usage {
+        cpu_m: or(&["resources", "cpu"], millicores, default.cpu_m),
+        memory_mi: or(&["resources", "memory"], mebibytes, default.memory_mi),
+        storage_mi: or(&["targets", "size"], mebibytes, default.storage_mi),
+    }
+}
+
+/// 提供者声明的一条默认规格（契约 DefaultResources）换算成额度；有项写错返回 None
+pub fn declared_usage(cpu: &str, memory: &str, storage: &str) -> Option<Usage> {
+    Some(Usage { cpu_m: millicores(cpu)?, memory_mi: mebibytes(memory)?, storage_mi: mebibytes(storage)? })
+}
+
+/// 租户里全部 App 与 Data 的合计。objects 的键用来去重（种类、命名空间、名称），值是 spec。
+/// `default_of(键, spec, 实例类型)` 给出该 Data 的提供者声明的默认规格，取不到时返回说明，整体返回错误
+pub fn tenant_usage<F>(objects: &BTreeMap<(String, String, String), Value>, mut default_of: F) -> Result<Usage, String>
+where
+    F: FnMut(&(String, String, String), &Value, Placement) -> Result<Usage, String>,
+{
     let mut total = Usage::default();
     let mut shared = BTreeSet::new();
-    for ((kind, _, _), spec) in objects {
-        match kind.as_str() {
+    for (key, spec) in objects {
+        match key.0.as_str() {
             "App" => total = total + app_usage(spec),
-            "Data" if dedicated(spec) => total = total + data_instance_usage(spec),
-            "Data" => {
-                shared.insert(spec["protocol"].as_str().unwrap_or_default().to_string());
-            }
+            "Data" => match placement(spec) {
+                Placement::Dedicated => {
+                    let d = if needs_defaults(spec) { default_of(key, spec, Placement::Dedicated)? } else { Usage::default() };
+                    total = total + data_instance_usage(spec, d);
+                }
+                Placement::Shared => {
+                    let proto = spec["protocol"].as_str().unwrap_or_default().to_string();
+                    if shared.insert(proto) {
+                        total = total + default_of(key, spec, Placement::Shared)?;
+                    }
+                }
+            },
             _ => {}
         }
     }
-    for _ in shared {
-        total = total + data_instance_usage(&Value::Null);
-    }
-    total
+    Ok(total)
 }
 
 /// 从 quota 类型 Policy 的 spec 合并上限：多条策略同时生效时每一项取最严的
@@ -220,6 +249,16 @@ mod tests {
         assert_eq!(d, Usage { cpu_m: 100, memory_mi: 128, storage_mi: 0 });
     }
 
+    /// 测试用的"提供者声明"：PostgreSQL 共用 50m/256Mi/2Gi、独立 50m/256Mi/1Gi；缓存独立 20m/64Mi/512Mi
+    fn declared(_: &(String, String, String), spec: &Value, p: Placement) -> Result<Usage, String> {
+        Ok(match (spec["protocol"].as_str(), p) {
+            (Some("postgres"), Placement::Shared) => declared_usage("50m", "256Mi", "2Gi").unwrap(),
+            (Some("postgres"), Placement::Dedicated) => declared_usage("50m", "256Mi", "1Gi").unwrap(),
+            (Some("redis"), Placement::Dedicated) => declared_usage("20m", "64Mi", "512Mi").unwrap(),
+            other => return Err(format!("没有声明 {other:?}")),
+        })
+    }
+
     #[test]
     fn shared_clusters_count_once_per_protocol() {
         let mut m = BTreeMap::new();
@@ -227,9 +266,29 @@ mod tests {
         m.insert(key("Data", "b"), json!({ "protocol": "postgres" }));
         m.insert(key("Data", "c"), json!({ "model": "kv", "protocol": "redis" }));
         m.insert(key("Data", "d"), json!({ "protocol": "postgres", "instance": "dedicated", "targets": { "size": "5Gi" } }));
-        let u = tenant_usage(&m);
-        // 共用 PostgreSQL 集群一个（50m/256Mi/2Gi）+ 缓存实例（20m/64Mi/512Mi）+ 独立 PostgreSQL（50m/256Mi/5Gi）
+        let u = tenant_usage(&m, declared).unwrap();
+        // 共用 PostgreSQL 集群一个（50m/256Mi/2Gi）+ 缓存实例（20m/64Mi/512Mi）+ 独立 PostgreSQL（50m/256Mi，盘按描述 5Gi）
         assert_eq!(u, Usage { cpu_m: 120, memory_mi: 576, storage_mi: 2048 + 512 + 5120 });
+    }
+
+    #[test]
+    fn defaults_come_from_the_provider_declaration() {
+        // 换一个默认规格不同的缓存实现：估算随声明变化，内核不改（D-0006 的验收）
+        let mut m = BTreeMap::new();
+        m.insert(key("Data", "c"), json!({ "model": "kv", "protocol": "redis" }));
+        let big = |_: &(String, String, String), _: &Value, _: Placement| Ok(declared_usage("500m", "1Gi", "4Gi").unwrap());
+        assert_eq!(tenant_usage(&m, big).unwrap(), Usage { cpu_m: 500, memory_mi: 1024, storage_mi: 4096 });
+        // 写全了资源的独立实例不需要声明
+        let mut full = BTreeMap::new();
+        full.insert(
+            key("Data", "c"),
+            json!({ "model": "kv", "protocol": "redis", "resources": { "cpu": "1", "memory": "2Gi" }, "targets": { "size": "1Gi" } }),
+        );
+        let none = |_: &(String, String, String), _: &Value, _: Placement| Err("不该问".to_string());
+        assert_eq!(tenant_usage(&full, none).unwrap(), Usage { cpu_m: 1000, memory_mi: 2048, storage_mi: 1024 });
+        // 取不到声明：整体报错，不按猜测的值放行
+        let unreachable = |_: &(String, String, String), _: &Value, _: Placement| Err("kv-x 不可达".to_string());
+        assert_eq!(tenant_usage(&m, unreachable), Err("kv-x 不可达".to_string()));
     }
 
     #[test]

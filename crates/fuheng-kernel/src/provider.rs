@@ -14,10 +14,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use fuheng_proto::v0::provider_lifecycle_client::ProviderLifecycleClient;
+use fuheng_proto::v0::{DescribeRequest, DescribeResponse, provider_lifecycle_client::ProviderLifecycleClient};
 use k8s_openapi::api::core::v1::ConfigMap;
 use kube::{Api, Client};
 use tokio::sync::Mutex;
@@ -33,6 +33,8 @@ const PROVIDER_PREFIX: &str = "providers.";
 /// 内核服务账号的投射令牌（受众 fuheng-provider），每次调用能力包时带上，能力包据此确认调用方是内核。
 /// kubelet 会定期轮换文件内容，所以每次现读
 const PROVIDER_TOKEN: &str = "/var/run/secrets/fuheng/provider/token";
+/// 能力包声明的默认规格缓存多久：换能力包、改规格后最多这么久生效
+const DEFAULTS_TTL: Duration = Duration::from_secs(300);
 
 type Attach = fn(Request<()>) -> Result<Request<()>, Status>;
 pub type Lifecycle = ProviderLifecycleClient<InterceptedService<Channel, Attach>>;
@@ -48,6 +50,23 @@ fn attach_token(mut r: Request<()>) -> Result<Request<()>, Status> {
 pub struct Providers {
     client: Client,
     channels: Mutex<HashMap<String, Channel>>,
+    /// 能力包名 → (取到的时间, Describe 里声明的默认规格)
+    defaults: Mutex<HashMap<String, (Instant, Declared)>>,
+}
+
+/// 能力包在 Describe 里声明的默认规格（契约 L11）：实例类型（dedicated、shared）→ 额度
+pub type Declared = BTreeMap<String, crate::quota::Usage>;
+
+/// 从 Describe 的返回取出默认规格；写法不对的条目报错
+pub fn declared_of(d: &DescribeResponse) -> Result<Declared, String> {
+    let mut out = Declared::new();
+    for r in &d.default_resources {
+        let u = crate::quota::declared_usage(&r.cpu, &r.memory, &r.storage).ok_or_else(|| {
+            format!("{} 实例的默认规格写法不对（cpu {:?}，memory {:?}，storage {:?}）", r.placement, r.cpu, r.memory, r.storage)
+        })?;
+        out.insert(r.placement.clone(), u);
+    }
+    Ok(out)
 }
 
 /// 找到的提供者
@@ -76,7 +95,7 @@ pub fn resolve(reg: &BTreeMap<String, String>, name: &str) -> Option<(String, St
 
 impl Providers {
     pub fn new(client: Client) -> Self {
-        Providers { client, channels: Mutex::new(HashMap::new()) }
+        Providers { client, channels: Mutex::new(HashMap::new()), defaults: Mutex::new(HashMap::new()) }
     }
 
     async fn registry(&self) -> Result<BTreeMap<String, String>, kube::Error> {
@@ -111,6 +130,25 @@ impl Providers {
             Some((key, addr)) => self.connect(key, addr).await,
             None => None,
         })
+    }
+
+    /// 能力包声明的默认规格（契约 K10：计划阶段按它估算配额）。`name` 同 [`Self::named`]。
+    /// 返回 (能力包名, 声明)；能力包没登记、不可达或没有声明时返回说明
+    pub async fn declared(&self, name: &str) -> Result<(String, Declared), String> {
+        let found = self.named(name).await.map_err(|e| format!("读不到能力包登记表：{e}"))?;
+        let Some(mut f) = found else { return Err(format!("没有登记 {name} 的能力包")) };
+        if let Some((at, d)) = self.defaults.lock().await.get(&f.key)
+            && at.elapsed() < DEFAULTS_TTL
+        {
+            return Ok((f.key.clone(), d.clone()));
+        }
+        let r = f.client.describe(DescribeRequest {}).await.map_err(|e| format!("能力包 {} 不可达：{}", f.key, e.message()))?;
+        let d = declared_of(r.get_ref()).map_err(|e| format!("能力包 {} 声明的{e}", f.key))?;
+        if d.is_empty() {
+            return Err(format!("能力包 {} 没有在 Describe 里声明默认规格（契约 L11）", f.key));
+        }
+        self.defaults.lock().await.insert(f.key.clone(), (Instant::now(), d.clone()));
+        Ok((f.key, d))
     }
 
     /// 实例绑定的提供者：已记下名字的找它（不退回默认值），否则用默认值
@@ -150,6 +188,22 @@ mod tests {
         // 早期实例记的是键名；登记表升级后迁到能力包名
         let r = reg(&[("providers.kv-hosted", "http://kv-hosted:50051"), ("data.kv.redis", "kv-hosted")]);
         assert_eq!(resolve(&r, "data.kv.redis").map(|f| f.0), Some("kv-hosted".into()));
+    }
+
+    #[test]
+    fn declarations_are_read_per_placement() {
+        use fuheng_proto::v0::DefaultResources;
+        let r = |p: &str, c: &str, m: &str, s: &str| DefaultResources {
+            placement: p.into(),
+            cpu: c.into(),
+            memory: m.into(),
+            storage: s.into(),
+        };
+        let d = DescribeResponse { default_resources: vec![r("dedicated", "20m", "64Mi", "512Mi")], ..Default::default() };
+        let got = declared_of(&d).unwrap();
+        assert_eq!(got["dedicated"], crate::quota::Usage { cpu_m: 20, memory_mi: 64, storage_mi: 512 });
+        let bad = DescribeResponse { default_resources: vec![r("shared", "lots", "64Mi", "1Gi")], ..Default::default() };
+        assert!(declared_of(&bad).unwrap_err().contains("shared"));
     }
 
     #[test]

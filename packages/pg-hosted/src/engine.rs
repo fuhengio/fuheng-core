@@ -58,6 +58,14 @@ impl Engine for Postgres {
             supported_methods: ["Describe", "Install", "Configure", "Start", "Stop", "Uninstall", "Health", "GetOperation"]
                 .map(String::from)
                 .to_vec(),
+            default_resources: [("dedicated", cluster::DEDICATED_STORAGE), ("shared", cluster::SHARED_STORAGE)]
+                .map(|(placement, storage)| pb::DefaultResources {
+                    placement: placement.into(),
+                    cpu: cluster::DEFAULT_CPU.into(),
+                    memory: cluster::DEFAULT_MEMORY.into(),
+                    storage: storage.into(),
+                })
+                .to_vec(),
         }
     }
 
@@ -91,7 +99,11 @@ impl Engine for Postgres {
             tenant: job.tenant.clone(),
             cpu: p.dedicated.then(|| job.resources.get("cpu").cloned()).flatten(),
             memory: p.dedicated.then(|| job.resources.get("memory").cloned()).flatten(),
-            storage: job.resources.get("storage").cloned().unwrap_or_else(|| if p.dedicated { "1Gi" } else { "2Gi" }.into()),
+            storage: job
+                .resources
+                .get("storage")
+                .cloned()
+                .unwrap_or_else(|| if p.dedicated { cluster::DEDICATED_STORAGE } else { cluster::SHARED_STORAGE }.into()),
         };
         let admin_pw = cluster::ensure(&kit.client, &spec).await?;
         kit.step(op, "cluster").await;
