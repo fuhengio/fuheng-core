@@ -415,7 +415,7 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
         for (who, own, name, to, what) in &cross {
             if !crate::tenancy::grants_project(&rules, &tenant, own, Some(name), to) {
                 invalid.push(format!(
-                    "{who}：依赖项目 {to} 的 {what}。跨项目访问须租户管理员先用 network 类型的 Policy 放行（from 项目 {own}、to 项目 {to}），                     目前没有这样的规则；平台不会把别的项目的连接信息和账号交给它（KN-20）"
+                    "{who}：依赖项目 {to} 的 {what}。跨项目访问须租户管理员先用 network 类型的 Policy 放行（from 项目 {own}、to 项目 {to}），目前没有这样的规则；平台不会把别的项目的连接信息和账号交给它（KN-20）"
                 ));
             }
         }
