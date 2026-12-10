@@ -1,0 +1,16 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# acme/web 里的 App 依赖 acme/board 的数据库（跨项目）。没有放行整个 board 项目的 network 规则时，
+# 内核拒绝生成计划，不把 board 的连接信息和账号交给它（契约 KN-20；H3 第 9 轮 B6）
+apiVersion: fuheng.dev/v0
+kind: App
+metadata: { name: peek, tenant: acme, project: web, env: dev }
+spec:
+  source:
+    type: image
+    image: "docker.io/library/postgres:17-alpine"
+    command: [ sh, -c, 'psql "$FUHENG_MESSAGES_DB_URL" -tAc "select 1" && exec sleep infinity' ]
+  dependsOn: [ { project: board, kind: Data, name: messages-db } ]
+  resources: { cpu: 50m, memory: 64Mi }
+  gracefulShutdown: 1s

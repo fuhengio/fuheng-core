@@ -18,6 +18,11 @@ step() { echo; echo "== $1"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 jp() { kubectl -n "$1" get "$2" "$3" -o jsonpath="$4" 2>/dev/null; }
 apppod() { kubectl -n $NS get pod -l "fuheng.dev/app=$1" --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null; }
+# 首次运行成功后，工作负载会改写为"镜像@摘要"，随之滚动一次（KN-18）；等它换完再取 Pod
+settled() {
+  for _ in $(seq 1 30); do kubectl -n $NS get deploy "$1" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | grep -q '@sha256:' && break; sleep 1; done
+  kubectl -n $NS rollout status deploy/"$1" --timeout=120s >/dev/null 2>&1
+}
 since() { printf '%.1f' "$(echo "$(date +%s.%N) - $1" | bc)"; }
 # 以共用集群的管理员身份执行 SQL
 admin_sql() {
@@ -61,6 +66,7 @@ fi
 check "Data orders-db 与 App orders-api 都就绪（用时 $(since "$t0") 秒，含首次创建共用集群）" "[ $rc -eq 0 ]"
 check "orders-db 放在租户共用集群 pg-shared.f-acme.svc" "[ \"\$(jp $NS data orders-db '{.status.endpoint.host}')\" = pg-shared.f-acme.svc ]"
 check "实例编号由内核分配（d- 加对象 UID）" "[ \"\$(jp $NS data orders-db '{.status.instanceId}')\" = d-\$(jp $NS data orders-db '{.metadata.uid}') ]"
+settled orders-api
 P=$(apppod orders-api)
 for i in $(seq 1 30); do kubectl -n $NS logs "$P" 2>/dev/null | grep -q "connected as" && break; sleep 1; done
 check "应用用注入的连接串连上数据库（日志：$(kubectl -n $NS logs "$P" 2>/dev/null | tail -1)）" "kubectl -n $NS logs $P | grep -q 'connected as u_'"
@@ -79,9 +85,33 @@ rc=$?
 check "Credential、Data、App 依次就绪（用时 $(since "$t0") 秒，含创建独立集群）" "[ $rc -eq 0 ]"
 check "reports-db 是独立集群，放在项目命名空间" "jp $NS data reports-db '{.status.endpoint.host}' | grep -qE '^pg-[0-9a-f]{8}\.$NS\.svc$'"
 check "凭证的值只在密钥库里，Credential 对象里没有" "! kubectl -n f-acme get credential reports-account -o json | grep -q \"\$(kubectl -n f-acme get secret fuheng-cred-reports-account -o jsonpath='{.data.password}' | base64 -d)\""
+settled reports
 P=$(apppod reports)
 for i in $(seq 1 30); do kubectl -n $NS logs "$P" 2>/dev/null | grep -q "connected as" && break; sleep 1; done
 check "应用以凭证里的账号 reports_account 连上" "kubectl -n $NS logs $P | grep -q 'connected as reports_account'"
+
+step "3b. 给有数据的库换引擎版本：开发环境也须人确认（KN-21；H3 第 9 轮 A3）"
+ENG=$(mktemp --suffix=.yaml)
+cat > "$ENG" <<'YAML'
+apiVersion: fuheng.dev/v0
+kind: Data
+metadata: { name: reports-db, tenant: acme, project: shop, env: dev }
+spec:
+  model: relational
+  protocol: postgres
+  data_class: confidential
+  instance: dedicated
+  engine: { name: postgres, version: "15" }
+  resources: { cpu: 100m, memory: 256Mi }
+  credential: { credential: reports-account }
+YAML
+out=$($FH apply -f "$ENG" 2>&1)
+pid=$(grep -o 'plan-[a-z0-9]\{12\}' <<<"$out" | head -1)
+echo "$out" | grep -E "说明|审批" | head -2 | sed 's/^/    /'
+check "开发环境的计划没有被策略放行，等人确认，并说明是换引擎版本（$pid）"   "[ -n \"$pid\" ] && grep -q '等待批准' <<<\"\$out\" && grep -q '换引擎版本' <<<\"\$out\""
+[ -n "$pid" ] && $FH plan reject "$pid" >/dev/null 2>&1
+check "驳回后 reports-db 没有被改动" "[ -z \"\$(jp $NS data reports-db '{.spec.engine.version}')\" ]"
+rm -f "$ENG"
 
 step "4. 共用集群里各库互相隔离"
 $FH apply -f $EX/audit.yaml --approve --wait --timeout 300 >/dev/null

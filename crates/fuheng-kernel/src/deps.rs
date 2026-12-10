@@ -65,9 +65,23 @@ pub async fn resolve(client: &Client, app: &App) -> Result<Resolved, Error> {
         return Ok(Resolved::Unsupported("缺少租户标签，请用 fuheng apply 提交".into()));
     };
     let mut inj = Injection::default();
+    let own = owner.project.clone().unwrap_or_default();
+    let mut rules = None;
 
     for dep in &app.spec.depends_on {
         let project = dep.project.clone().or(owner.project.clone()).unwrap_or_default();
+        // 跨项目依赖：没有本租户的 network 规则放行，不下发对方的连接信息和账号（契约 KN-20；H3 第 9 轮 B6）
+        if project != own {
+            if rules.is_none() {
+                rules = Some(crate::tenancy::tenant_rules(client, &owner.tenant).await?);
+            }
+            if !crate::tenancy::grants_project(rules.as_deref().unwrap_or_default(), &owner.tenant, &own, Some(&app_name), &project) {
+                return Ok(Resolved::Unsupported(format!(
+                    "依赖项目 {project} 的 {} {}：跨项目访问须租户管理员先用 network 类型的 Policy 放行，目前没有这样的规则",
+                    dep.kind, dep.name
+                )));
+            }
+        }
         let ns = project_namespace(&owner.tenant, &project, owner.env.as_deref().unwrap_or_default());
         match dep.kind.as_str() {
             "Data" => {

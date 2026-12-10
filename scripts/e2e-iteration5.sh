@@ -107,6 +107,14 @@ $FH apply -f $EX/allow-web-to-board.yaml --approve --wait --timeout 60 >/dev/nul
 check "acme/web 能访问 acme/board 的留言板" "expect_reach yes reach_http $WEB $GB_URL"
 check "放行只到留言板 8080，acme/web 仍连不上 board 的缓存" "expect_reach no reach_tcp $WEB $KV_HOST 6379"
 check "globex 仍然访问不到" "expect_reach no reach_http $GLOBEX $GB_URL"
+out=$($FH apply -f $EX/peek-board-db.yaml --approve 2>&1)
+check "跨项目依赖 board 的数据库：只放行了留言板这个 App 时，生成计划时被拒绝（KN-20）" "echo \"\$out\" | grep -q '跨项目访问须租户管理员先用 network'"
+check "被拒绝后 acme/web 里没有 peek，也没有拿到 board 的连接信息"   "! kubectl -n $WEB get apps.fuheng.dev peek >/dev/null 2>&1 && ! kubectl -n $WEB get secret peek-fuheng-env >/dev/null 2>&1"
+$FH apply -f $EX/allow-web-to-board-data.yaml --approve --wait --timeout 60 >/dev/null
+$FH apply -f $EX/peek-board-db.yaml --approve --wait --timeout 300 >/dev/null 2>&1
+check "租户管理员放行 web → board 整个项目后，跨项目依赖照常注入并连上库"   "[ -n \"\$(kubectl -n $WEB get secret peek-fuheng-env -o jsonpath='{.data.FUHENG_MESSAGES_DB_URL}' 2>/dev/null)\" ] && [ \"\$(jp $WEB apps.fuheng.dev peek '{.status.phase}')\" = Running ]"
+$FH delete app peek -t acme -p web -e dev --approve --wait --timeout 120 >/dev/null 2>&1
+$FH delete policy web-to-board-data -t acme --approve --wait --timeout 60 >/dev/null 2>&1
 
 step "6. 跨租户互通：双方各自声明才生效"
 $FH apply -f $EX/allow-globex-acme.yaml --approve --wait --timeout 60 >/dev/null

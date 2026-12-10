@@ -89,6 +89,9 @@ pub struct AlwaysHuman {
     /// 例外：confirmed_empty 表示内核确认对象里没有数据时按原有规则判定
     #[serde(default)]
     pub unless: Option<String>,
+    /// 只对改了这个字段（点分路径，新值与上一版不同）的步骤生效，如 engine.version（KN-21）
+    #[serde(default)]
+    pub field: Option<String>,
 }
 
 /// 审批方式由松到严
@@ -159,16 +162,42 @@ impl Registry {
         self.policy_default.get(env).cloned().unwrap_or_else(|| "human".into())
     }
 
-    /// 这一步是否必须人确认（契约 always_human，P10）。confirmed_empty 为内核对对象是否为空的确认结果
-    pub fn always_human(&self, class: &str, kind: &str, op: &str, confirmed_empty: bool) -> bool {
+    /// 这一步是否必须人确认（契约 always_human，P10）。previous、spec 为上一版和这一版的 spec（新建、删除时 previous 或 spec 可为空），
+    /// 用于带 field 的条目；confirmed_empty 为内核对对象是否为空的确认结果
+    pub fn always_human(
+        &self,
+        class: &str,
+        kind: &str,
+        op: &str,
+        previous: Option<&serde_json::Value>,
+        spec: &serde_json::Value,
+        confirmed_empty: bool,
+    ) -> bool {
         self.always_human.iter().any(|a| {
-            a.class == class && a.kind == kind && a.op == op && !(a.unless.as_deref() == Some("confirmed_empty") && confirmed_empty)
+            a.class == class
+                && a.kind == kind
+                && a.op == op
+                && a.field.as_deref().is_none_or(|f| field_changed(previous, spec, f))
+                && !(a.unless.as_deref() == Some("confirmed_empty") && confirmed_empty)
         })
+    }
+
+    /// 带 field 的 always_human 条目里，有没有一条会被这个字段的变化触发（用于判断要不要确认对象是否为空）
+    pub fn always_human_fields(&self, kind: &str, op: &str) -> Vec<String> {
+        self.always_human.iter().filter(|a| a.kind == kind && a.op == op).filter_map(|a| a.field.clone()).collect()
     }
 
     pub fn weight(&self, risk: &str) -> i64 {
         self.cumulative.weights.get(risk).copied().unwrap_or(10)
     }
+}
+
+/// 点分路径上的字段在这一版里写了、且与上一版不同（新建时上一版为空）
+pub fn field_changed(previous: Option<&serde_json::Value>, spec: &serde_json::Value, path: &str) -> bool {
+    let p = format!("/{}", path.replace('.', "/"));
+    let at = |v: Option<&serde_json::Value>| v.and_then(|v| v.pointer(&p)).filter(|x| !x.is_null()).cloned();
+    let now = at(Some(spec));
+    now.is_some() && now != at(previous)
 }
 
 #[cfg(test)]
@@ -200,11 +229,27 @@ mod tests {
     #[test]
     fn deleting_data_always_needs_human_unless_confirmed_empty() {
         let r = Registry::load();
-        assert!(r.always_human("data.release", "Data", "delete", false), "G-03：有数据或无法确认时必须人确认");
-        assert!(!r.always_human("data.release", "Data", "delete", true), "确认为空时按原有规则");
-        assert!(!r.always_human("app.delete", "App", "delete", false));
+        let none = json!(null);
+        assert!(r.always_human("data.release", "Data", "delete", None, &none, false), "G-03：有数据或无法确认时必须人确认");
+        assert!(!r.always_human("data.release", "Data", "delete", None, &none, true), "确认为空时按原有规则");
+        assert!(!r.always_human("app.delete", "App", "delete", None, &none, false));
         // 累计豁免不包含删除（G-03 与 2026-12-06 的放宽不冲突）
         assert!(!r.cumulative.exempt(Some("dev"), "delete"));
+    }
+
+    #[test]
+    fn changing_engine_version_of_data_needs_human_unless_confirmed_empty() {
+        let r = Registry::load();
+        let v17 = json!({ "model": "relational", "engine": { "name": "postgres", "version": "17" } });
+        let v15 = json!({ "model": "relational", "engine": { "name": "postgres", "version": "15" } });
+        let v18 = json!({ "model": "relational", "engine": { "name": "postgres", "version": "18" } });
+        assert!(r.always_human("data.update", "Data", "update", Some(&v17), &v15, false), "H3 A3：降级须人确认");
+        assert!(r.always_human("data.update", "Data", "update", Some(&v17), &v18, false), "升级同样不可逆，须人确认");
+        assert!(!r.always_human("data.update", "Data", "update", Some(&v17), &v15, true), "确认从未创建过实例时按原有规则");
+        let bigger = json!({ "model": "relational", "engine": { "name": "postgres", "version": "17" }, "resources": { "memory": "1Gi" } });
+        assert!(!r.always_human("data.update", "Data", "update", Some(&v17), &bigger, false), "不改引擎版本的修改按原有规则");
+        assert!(!r.always_human("data.create", "Data", "create", None, &v17, false), "新建不受影响");
+        assert_eq!(r.always_human_fields("Data", "update"), vec!["engine.version".to_string()]);
     }
 
     #[test]

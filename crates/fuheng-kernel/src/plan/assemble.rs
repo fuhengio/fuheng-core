@@ -320,6 +320,8 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
     let mut must_human: Vec<String> = Vec::new();
     // 删除时可能有数据的 Data（契约 always_human、P10；M1 评审 G-03）
     let mut may_hold_data: Vec<String> = Vec::new();
+    // 改可能有数据的库的引擎版本（契约 always_human 带 field 的一条、KN-21；H3 第 9 轮 A3）
+    let mut engine_changed: Vec<String> = Vec::new();
     let mut reached: Vec<String> = Vec::new();
     let (mut cpu, mut mem) = (0.0, 0.0);
 
@@ -357,11 +359,19 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
             object: i.object_ref(),
             status: "pending".into(),
         });
-        // 删除 Data：只有内核能确认它从未创建过实例时才按原有规则判定，否则不论环境、策略都须人确认
-        let confirmed_empty =
-            (i.kind == "Data" && i.op == "delete").then(|| i.previous.as_ref().is_some_and(crate::data::never_provisioned));
-        if reg.always_human(&class.id, &i.kind, i.op, confirmed_empty == Some(true)) {
-            may_hold_data.push(format!("Data {}", i.name));
+        // 删除 Data、改有数据的库的引擎版本（KN-21）：只有内核能确认它从未创建过实例时才按原有规则判定，
+        // 否则不论环境、策略都须人确认
+        let spec = i.spec();
+        let watched = i.kind == "Data"
+            && (i.op == "delete"
+                || reg.always_human_fields(&i.kind, i.op).iter().any(|f| fuheng_api::actions::field_changed(prev_spec.as_ref(), &spec, f)));
+        let confirmed_empty = watched.then(|| i.previous.as_ref().is_some_and(crate::data::never_provisioned));
+        if reg.always_human(&class.id, &i.kind, i.op, prev_spec.as_ref(), &spec, confirmed_empty == Some(true)) {
+            if i.op == "delete" {
+                may_hold_data.push(format!("Data {}", i.name));
+            } else {
+                engine_changed.push(format!("Data {}", i.name));
+            }
         }
         if i.kind == "Data" && i.op == "update" && moves_data(i) {
             must_human.push(format!("Data {}", i.name));
@@ -394,7 +404,7 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
     }
 
     let escalated = score >= reg.cumulative.escalate_at;
-    if escalated || irreversible || !must_human.is_empty() || !may_hold_data.is_empty() {
+    if escalated || irreversible || !must_human.is_empty() || !may_hold_data.is_empty() || !engine_changed.is_empty() {
         mode = "human".into();
     }
     let mut usage = Vec::new();
@@ -480,6 +490,12 @@ pub fn assemble(inp: &Inputs, items: &[Item]) -> PlanStatus {
         }
         if !may_hold_data.is_empty() {
             why.push(format!("要删除的 {} 里可能有数据，不论环境和策略都需人确认", may_hold_data.join("、")));
+        }
+        if !engine_changed.is_empty() {
+            why.push(format!(
+                "{} 要换引擎版本，里面可能有数据，数据目录换版本通常不可逆，不论环境和策略都需人确认",
+                engine_changed.join("、")
+            ));
         }
         if escalated {
             why.push(format!("累计分值 {score} 达到阈值 {}，需人确认（KN-08）", reg.cumulative.escalate_at));
@@ -647,6 +663,51 @@ mod tests {
         // 没写 instance 与写 shared 落点相同，不算换实例
         let st = assemble(&inp, &[item("Data", "update", Some(d(None)), Some(d(Some("shared"))))]);
         assert!(!st.message.unwrap_or_default().contains("不会迁移"));
+    }
+
+    /// H3 第 9 轮 A3：开发环境里给有数据的库降引擎版本，被策略自动放行（KN-21）
+    #[test]
+    fn changing_engine_version_of_data_that_may_hold_data_needs_human_in_any_env() {
+        let reg = Registry::load();
+        let spec = |v: &str| json!({ "model": "relational", "protocol": "postgres", "data_class": "internal", "engine": { "name": "postgres", "version": v } });
+        let obj = |v: &str, used: bool| {
+            if used {
+                json!({ "metadata": { "name": "reports-db", "generation": 1, "annotations": { "fuheng.dev/applied": "g1-c1" } },
+                        "spec": spec(v), "status": { "phase": "Running", "provider": "pg", "instanceId": "d-1" } })
+            } else {
+                json!({ "metadata": { "name": "reports-db", "generation": 1 }, "spec": spec(v), "status": { "phase": "Unsupported" } })
+            }
+        };
+        for env in ["dev", "preview", "prod"] {
+            for to in ["15", "18"] {
+                let mut it = item("Data", "update", Some(obj("17", true)), Some(json!({ "spec": spec(to) })));
+                it.env = Some(env.into());
+                let st = assemble(&inputs(&reg, Some(env), vec![], 0), &[it]);
+                assert_eq!(st.status.as_deref(), Some("pending_approval"), "{env} 17 → {to}");
+                assert_eq!(st.approval.as_ref().unwrap().mode, "human");
+                assert!(st.message.unwrap_or_default().contains("换引擎版本"));
+            }
+        }
+        // 租户策略写了自动放行也不行
+        let rule = ApprovalRule { action_class: "data.update".into(), env: Some("dev".into()), require: "auto".into() };
+        let st = assemble(
+            &inputs(&reg, Some("dev"), vec![rule], 0),
+            &[item("Data", "update", Some(obj("17", true)), Some(json!({ "spec": spec("15") })))],
+        );
+        assert_eq!(st.status.as_deref(), Some("pending_approval"));
+        // 从未创建过实例：按原有规则，开发环境由策略放行
+        let st = assemble(
+            &inputs(&reg, Some("dev"), vec![], 0),
+            &[item("Data", "update", Some(obj("17", false)), Some(json!({ "spec": spec("15") })))],
+        );
+        assert_eq!(st.status.as_deref(), Some("approved"), "{:?}", st.message);
+        assert_eq!(st.changes[0].confirmed_empty, Some(true));
+        // 不改引擎版本的修改照旧
+        let st = assemble(
+            &inputs(&reg, Some("dev"), vec![], 0),
+            &[item("Data", "update", Some(obj("17", true)), Some(json!({ "spec": spec("17") })))],
+        );
+        assert!(!st.message.unwrap_or_default().contains("换引擎版本"));
     }
 
     /// M1 评审 G-03：H3 第 5 轮 J3 在开发环境里先去掉依赖、再删数据库，未经人确认就执行了

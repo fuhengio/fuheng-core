@@ -1,0 +1,12 @@
+# Copyright 2026 成都商盟互动科技有限公司
+# SPDX-License-Identifier: Apache-2.0
+
+# 租户管理员放行 acme/web 访问整个 acme/board 项目（含其中的数据），跨项目依赖随之可以下发连接信息
+apiVersion: fuheng.dev/v0
+kind: Policy
+metadata: { name: web-to-board-data, tenant: acme }
+spec:
+  type: network
+  allow:
+    - from: { tenant: acme, project: web }
+      to: { tenant: acme, project: board }

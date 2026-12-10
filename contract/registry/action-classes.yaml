@@ -221,9 +221,14 @@ cumulative:
 #                            该 Data 从未交给能力包（状态里没有 provider、endpoint、operation，
 #                            也没有内核写过的执行注解），即从未创建过实例。无法确认的一律按有数据处理。
 #                            确认结果由内核写入计划的 changes[].confirmedEmpty，计入哈希
+#   field                    只对改了这个字段的步骤生效（新值与上一版不同）。计划文档里看不到字段级变化，
+#                            这类条目由内核执行（KN-21），校验器只检查条目本身
 # 这是安全规则的收紧，来源 M1 里程碑评审 G-03，记录在 README 的"安全规则变更记录"（2026-12-07）。
+# 引擎版本一条来源 H3 第 9 轮 A3（2026-12-10）：开发环境里给有数据的库降引擎版本被策略自动放行。
+# 数据目录换版本（升级或降级）通常不可逆，有数据时一律人确认；回滚计划仍按 P9。
 always_human:
   - { class: data.release, op: delete, kind: Data, unless: confirmed_empty }
+  - { class: data.update, op: update, kind: Data, field: engine.version, unless: confirmed_empty }
 
 # 无人值守规则：按动作实际生效的审批方式判定，不按类别名判定。
 # 实际生效的审批方式 = 本表的 approval 与 Policy 要求中较严的一个。

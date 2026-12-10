@@ -125,6 +125,25 @@ pub fn effective(declared: &BTreeMap<String, Vec<Allow>>) -> Vec<Allow> {
     out
 }
 
+/// 同一租户内的规则是否放行了项目 from_project（里的对象 from_app）到项目 to_project 的访问（契约 KN-20）。
+/// to 限定到某个 App 的规则只开放那个 App，不算放行整个项目里的数据
+pub fn grants_project(rules: &[Allow], tenant: &str, from_project: &str, from_app: Option<&str>, to_project: &str) -> bool {
+    rules.iter().any(|a| {
+        a.from.tenant == tenant
+            && a.to.tenant == tenant
+            && a.from.project.as_deref().is_none_or(|p| p == from_project)
+            && a.from.app.as_deref().is_none_or(|n| Some(n) == from_app)
+            && a.to.project.as_deref().is_none_or(|p| p == to_project)
+            && a.to.app.is_none()
+    })
+}
+
+/// 本租户已生效的、两端都在本租户内的放行规则
+pub async fn tenant_rules(client: &Client, tenant: &str) -> Result<Vec<Allow>, Error> {
+    let (declared, _) = policies(client, tenant).await?;
+    Ok(effective(&declared).into_iter().filter(|a| a.from.tenant == tenant && a.to.tenant == tenant).collect())
+}
+
 /// 规则 a 是否落在命名空间（tenant, project）上
 fn targets(a: &Allow, tenant: &str, project: Option<&str>) -> bool {
     a.to.tenant == tenant && project.is_some() && (a.to.project.is_none() || a.to.project.as_deref() == project)
@@ -343,6 +362,29 @@ async fn logs_access(client: &Client, ns: &str, tenant: &str) -> Result<(), Erro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cross_project_access_needs_a_rule_within_the_tenant() {
+        let p = |t: &str, pr: Option<&str>, app: Option<&str>| Peer {
+            tenant: t.into(),
+            project: pr.map(String::from),
+            app: app.map(String::from),
+        };
+        let rule = |from: Peer, to: Peer| Allow { from, to, ports: vec![] };
+        assert!(!grants_project(&[], "acme", "shop", Some("peek"), "board"), "H3 B6：没有规则不放行");
+        let exact = rule(p("acme", Some("shop"), None), p("acme", Some("board"), None));
+        assert!(grants_project(std::slice::from_ref(&exact), "acme", "shop", Some("peek"), "board"));
+        assert!(!grants_project(&[exact], "acme", "web", Some("peek"), "board"), "别的项目不算");
+        let whole = rule(p("acme", None, None), p("acme", None, None));
+        assert!(grants_project(&[whole], "acme", "shop", None, "board"), "整个租户互通");
+        let one_app = rule(p("acme", Some("shop"), Some("reports")), p("acme", Some("board"), None));
+        assert!(grants_project(std::slice::from_ref(&one_app), "acme", "shop", Some("reports"), "board"));
+        assert!(!grants_project(&[one_app], "acme", "shop", Some("peek"), "board"), "只放行了 reports");
+        let to_app = rule(p("acme", Some("shop"), None), p("acme", Some("board"), Some("guestbook")));
+        assert!(!grants_project(&[to_app], "acme", "shop", Some("peek"), "board"), "只开放 board 的一个 App，不含数据");
+        let other = rule(p("globex", None, None), p("acme", Some("board"), None));
+        assert!(!grants_project(&[other], "acme", "shop", Some("peek"), "board"), "别的租户的规则不算");
+    }
+
     use super::*;
 
     #[test]

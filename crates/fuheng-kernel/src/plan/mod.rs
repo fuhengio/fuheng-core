@@ -254,6 +254,9 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
     let mut items = Vec::new();
     let mut unsupported = Vec::new();
     let mut invalid = Vec::new();
+    // 跨项目的依赖（契约 KN-20）：(对象, 本项目, 对象名, 被依赖的项目, 被依赖的对象)，等收齐本计划里的 network 规则后核对
+    let mut cross: Vec<(String, String, String, String, String)> = Vec::new();
+    let mut plan_rules: Vec<crate::tenancy::Allow> = Vec::new();
 
     for t in &targets {
         let l = t.object["metadata"]["labels"].as_object().cloned().unwrap_or_default();
@@ -325,6 +328,9 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
                 }
             }
             "Policy" => {
+                plan_rules.extend(
+                    crate::tenancy::allows_of(&dry["spec"]).into_iter().filter(|a| a.from.tenant == tenant && a.to.tenant == tenant),
+                );
                 let foreign: Vec<_> = crate::tenancy::allows_of(&dry["spec"])
                     .into_iter()
                     .filter(|a| !crate::tenancy::own_rule(&tenant, a))
@@ -354,6 +360,15 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
                 invalid.push(format!("{}：operations 类型的 Agent 只能在平台作用域声明，不能出现在租户里（R8）", t.display()));
             }
             _ => {}
+        }
+        if matches!(t.kind.kind, "App" | "Job") {
+            let own = project.clone().unwrap_or_default();
+            for d in dry["spec"]["dependsOn"].as_array().into_iter().flatten() {
+                if let Some(p) = d["project"].as_str().filter(|p| *p != own) {
+                    let what = format!("{} {}", d["kind"].as_str().unwrap_or_default(), d["name"].as_str().unwrap_or_default());
+                    cross.push((t.display(), own.clone(), t.name.clone(), p.to_string(), what));
+                }
+            }
         }
         if matches!(t.kind.kind, "App" | "Data" | "Job" | "Model") {
             for f in zero_resources(&dry["spec"]["resources"]) {
@@ -393,6 +408,17 @@ async fn compute(plan: &Plan, ctx: &Ctx) -> Result<Action, Error> {
             notes,
             reaches,
         });
+    }
+    if !cross.is_empty() {
+        let mut rules = crate::tenancy::tenant_rules(client, &tenant).await?;
+        rules.extend(plan_rules);
+        for (who, own, name, to, what) in &cross {
+            if !crate::tenancy::grants_project(&rules, &tenant, own, Some(name), to) {
+                invalid.push(format!(
+                    "{who}：依赖项目 {to} 的 {what}。跨项目访问须租户管理员先用 network 类型的 Policy 放行（from 项目 {own}、to 项目 {to}），                     目前没有这样的规则；平台不会把别的项目的连接信息和账号交给它（KN-20）"
+                ));
+            }
+        }
     }
     if !invalid.is_empty() {
         return refuse(ctx, plan, format!("计划违反平台规则。{}", invalid.join("；"))).await;
@@ -919,7 +945,7 @@ async fn start(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Err
             return Ok(Action::await_change());
         }
     }
-    // 按"确认为空"放行的删除，执行前再确认一次（KN-14）：计划生成后已交给能力包的，可能已经有数据，计划作废
+    // 按"确认为空"放行的删除、换引擎版本，执行前再确认一次（KN-14、KN-21）：计划生成后已交给能力包的，可能已经有数据，计划作废
     for c in st.changes.iter().filter(|c| c.confirmed_empty == Some(true)) {
         let still_empty = match kind_of(&c.object.kind).and_then(|k| ns_for(&st, k, c.object.project.as_deref()).map(|ns| (k, ns))) {
             Some((kind, ns)) => match objects(client, &ns, kind).get_opt(&c.object.name).await? {
@@ -931,8 +957,10 @@ async fn start(plan: &Plan, ctx: &Ctx, mut st: PlanStatus) -> Result<Action, Err
         if !still_empty {
             st.status = Some("superseded".into());
             st.message = Some(format!(
-                "{} {} 在计划生成后已开始创建实例，可能已经有数据，删除需人确认；计划作废，请重新提交",
-                c.object.kind, c.object.name
+                "{} {} 在计划生成后已开始创建实例，可能已经有数据，{}需人确认；计划作废，请重新提交",
+                c.object.kind,
+                c.object.name,
+                if c.op == "delete" { "删除" } else { "换引擎版本" }
             ));
             save(ctx, plan, st).await?;
             return Ok(Action::await_change());
