@@ -5,6 +5,7 @@
 
 use fuheng_api::Phase;
 use k8s_openapi::api::{apps::v1::Deployment, core::v1::Pod};
+use kube::ResourceExt;
 
 /// 这些等待原因说明不会自行恢复，直接判为失败，并把原因告诉用户
 const FATAL_WAITING: &[(&str, &str)] = &[
@@ -22,7 +23,13 @@ pub struct Observed {
     pub ready: i32,
 }
 
-pub fn observe(desired: i32, deploy: &Deployment, pods: &[Pod]) -> Observed {
+/// 当前这一版的 Pod 模板标识（Pod 上的 `pod-template-hash` 标签）
+pub const TEMPLATE_HASH: &str = "pod-template-hash";
+
+/// `current`：Deployment 当前这一版对应的 ReplicaSet 的 `pod-template-hash`。
+/// 只有这一版的 Pod 才用来判断失败：上一版（或更早）残留的坏 Pod 不算（H3 J5b、DeepSeek A1）。
+/// 控制器还没看到最新的 spec，或找不到当前这一版时，不据 Pod 判失败，只看进度期限。
+pub fn observe(desired: i32, deploy: &Deployment, pods: &[Pod], current: Option<&str>) -> Observed {
     let st = deploy.status.clone().unwrap_or_default();
     let ready = st.ready_replicas.unwrap_or(0);
     let updated = st.updated_replicas.unwrap_or(0);
@@ -33,8 +40,11 @@ pub fn observe(desired: i32, deploy: &Deployment, pods: &[Pod]) -> Observed {
         _ => false,
     };
 
-    if let Some(reason) = fatal_pod_reason(pods) {
-        return Observed { phase: Phase::Failed, message: Some(reason), ready };
+    if generation_seen && let Some(cur) = current {
+        let mine: Vec<&Pod> = pods.iter().filter(|p| p.labels().get(TEMPLATE_HASH).map(String::as_str) == Some(cur)).collect();
+        if let Some(reason) = fatal_pod_reason(&mine) {
+            return Observed { phase: Phase::Failed, message: Some(reason), ready };
+        }
     }
     let deadline = st.conditions.unwrap_or_default().into_iter().find(|c| {
         c.type_.as_deref() == Some("Progressing")
@@ -51,7 +61,7 @@ pub fn observe(desired: i32, deploy: &Deployment, pods: &[Pod]) -> Observed {
     Observed { phase: Phase::Progressing, message: Some(format!("就绪 {ready}/{desired}")), ready }
 }
 
-fn fatal_pod_reason(pods: &[Pod]) -> Option<String> {
+fn fatal_pod_reason(pods: &[&Pod]) -> Option<String> {
     for pod in pods {
         if pod.metadata.deletion_timestamp.is_some() {
             continue;
@@ -90,8 +100,12 @@ mod tests {
     }
 
     fn pod(waiting_reason: &str) -> Pod {
+        pod_of("new", waiting_reason)
+    }
+
+    fn pod_of(hash: &str, waiting_reason: &str) -> Pod {
         serde_json::from_value(json!({
-            "metadata": { "name": "web-1" },
+            "metadata": { "name": format!("web-{hash}-1"), "labels": { "pod-template-hash": hash } },
             "status": { "containerStatuses": [ {
                 "name": "app", "image": "x", "imageID": "", "ready": false, "restartCount": 4,
                 "state": { "waiting": { "reason": waiting_reason, "message": "back-off" } }
@@ -104,7 +118,7 @@ mod tests {
     fn running_when_all_ready() {
         let d =
             deploy(2, json!({ "observedGeneration": 2, "replicas": 2, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2 }));
-        let o = observe(2, &d, &[]);
+        let o = observe(2, &d, &[], Some("new"));
         assert_eq!(o.phase, Phase::Running);
         assert_eq!(o.message, None);
     }
@@ -113,23 +127,23 @@ mod tests {
     fn progressing_while_rolling_or_stale() {
         let d =
             deploy(3, json!({ "observedGeneration": 2, "replicas": 2, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2 }));
-        assert_eq!(observe(2, &d, &[]).phase, Phase::Progressing, "控制器尚未看到最新的 spec");
+        assert_eq!(observe(2, &d, &[], Some("new")).phase, Phase::Progressing, "控制器尚未看到最新的 spec");
         let d =
             deploy(2, json!({ "observedGeneration": 2, "replicas": 3, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2 }));
-        assert_eq!(observe(2, &d, &[]).phase, Phase::Progressing, "旧副本还没退出");
+        assert_eq!(observe(2, &d, &[], Some("new")).phase, Phase::Progressing, "旧副本还没退出");
         let d = deploy(1, json!({ "observedGeneration": 1, "replicas": 2, "updatedReplicas": 2, "readyReplicas": 1 }));
-        assert_eq!(observe(2, &d, &[]).message.as_deref(), Some("就绪 1/2"));
+        assert_eq!(observe(2, &d, &[], Some("new")).message.as_deref(), Some("就绪 1/2"));
     }
 
     #[test]
     fn image_pull_and_crashloop_fail() {
         let d = deploy(1, json!({ "observedGeneration": 1 }));
-        let o = observe(1, &d, &[pod("ImagePullBackOff")]);
+        let o = observe(1, &d, &[pod("ImagePullBackOff")], Some("new"));
         assert_eq!(o.phase, Phase::Failed);
         assert!(o.message.unwrap().starts_with("镜像拉取失败"));
-        let o = observe(1, &d, &[pod("CrashLoopBackOff")]);
+        let o = observe(1, &d, &[pod("CrashLoopBackOff")], Some("new"));
         assert!(o.message.unwrap().contains("已重启 4 次"));
-        assert_eq!(observe(1, &d, &[pod("ContainerCreating")]).phase, Phase::Progressing);
+        assert_eq!(observe(1, &d, &[pod("ContainerCreating")], Some("new")).phase, Phase::Progressing);
     }
 
     #[test]
@@ -139,8 +153,29 @@ mod tests {
             json!({ "observedGeneration": 1, "conditions": [
             { "type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded", "message": "web has timed out" } ] }),
         );
-        let o = observe(1, &d, &[]);
+        let o = observe(1, &d, &[], Some("new"));
         assert_eq!(o.phase, Phase::Failed);
         assert!(o.message.unwrap().contains("timed out"));
+    }
+
+    #[test]
+    fn stale_pods_of_old_template_do_not_fail() {
+        // 回滚到上一版时，新版本（坏镜像）的 Pod 还没被删掉：不能把它算成回滚失败
+        let d =
+            deploy(3, json!({ "observedGeneration": 3, "replicas": 3, "updatedReplicas": 2, "readyReplicas": 2, "availableReplicas": 2 }));
+        let o = observe(2, &d, &[pod_of("bad", "ErrImagePull")], Some("good"));
+        assert_eq!(o.phase, Phase::Progressing);
+        // 当前这一版自己的 Pod 拉不到镜像，照样判失败
+        let o = observe(2, &d, &[pod_of("bad", "ErrImagePull"), pod_of("good", "ImagePullBackOff")], Some("good"));
+        assert_eq!(o.phase, Phase::Failed);
+    }
+
+    #[test]
+    fn no_pod_verdict_before_controller_catches_up() {
+        // 刚改完 Deployment、控制器还没看到新 spec：残留的坏 Pod 属于哪一版说不清，不据此判失败
+        let d = deploy(4, json!({ "observedGeneration": 3 }));
+        assert_eq!(observe(1, &d, &[pod_of("x", "ErrImagePull")], Some("x")).phase, Phase::Progressing);
+        let d = deploy(4, json!({ "observedGeneration": 4 }));
+        assert_eq!(observe(1, &d, &[pod_of("x", "ErrImagePull")], None).phase, Phase::Progressing);
     }
 }

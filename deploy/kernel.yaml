@@ -98,6 +98,10 @@ rules:
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [get, list, watch, create, patch, update, delete]
+  # 判断发布成败只看当前这一版的 Pod，要读 ReplicaSet 的修订号与 pod-template-hash（只读）
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list]
   - apiGroups: [""]
     resources: [services]
     verbs: [get, list, watch, create, patch, update, delete]

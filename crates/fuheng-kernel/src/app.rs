@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use fuheng_api::{App, AppStatus, KERNEL_MANAGER, Phase, labels};
 use k8s_openapi::api::{
-    apps::v1::Deployment,
+    apps::v1::{Deployment, ReplicaSet},
     core::v1::{Pod, Secret, Service},
 };
 use kube::{
@@ -130,7 +130,8 @@ pub async fn reconcile(app: Arc<App>, ctx: Arc<Ctx>) -> Result<Action, Error> {
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), &ns);
     let sel = workload::selector(&app).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
     let pod_list = pods.list(&ListParams::default().labels(&sel)).await?;
-    let obs = status::observe(desired.replicas, &applied, &pod_list.items);
+    let current = current_template(&ctx, &ns, &sel, &applied).await?;
+    let obs = status::observe(desired.replicas, &applied, &pod_list.items, current.as_deref());
     // 这一版运行成功：记下它实际的摘要，以后按摘要固定
     let mut images = images;
     if obs.phase == Phase::Running
@@ -205,4 +206,19 @@ async fn keep_routed_ports(ctx: &Ctx, ns: &str, name: &str, svcs: &Api<Service>,
     let aliased = !extra.is_empty();
     ports.extend(extra);
     Ok(aliased)
+}
+
+/// Deployment 当前这一版的 ReplicaSet 的 `pod-template-hash`：属主是这个 Deployment、修订号与 Deployment 相同。
+/// 控制器还没建好这一版时返回 None。
+async fn current_template(ctx: &Ctx, ns: &str, sel: &str, deploy: &Deployment) -> Result<Option<String>, Error> {
+    const REVISION: &str = "deployment.kubernetes.io/revision";
+    let Some(rev) = deploy.annotations().get(REVISION) else { return Ok(None) };
+    let uid = deploy.metadata.uid.as_deref();
+    let rss: Api<ReplicaSet> = Api::namespaced(ctx.client.clone(), ns);
+    let list = rss.list(&ListParams::default().labels(sel)).await?;
+    Ok(list
+        .items
+        .iter()
+        .find(|rs| rs.annotations().get(REVISION) == Some(rev) && rs.owner_references().iter().any(|o| Some(o.uid.as_str()) == uid))
+        .and_then(|rs| rs.labels().get(status::TEMPLATE_HASH).cloned()))
 }
