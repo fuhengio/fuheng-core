@@ -50,8 +50,11 @@ check "状态里的 observedGeneration 跟上最新提交" \
 
 step "4. 多租户：另一个租户里的同名应用"
 $FH apply -f $EX/other-tenant.yaml --approve --wait --timeout 120
-check "globex 的 web 就绪，且与 acme 的 web 分处不同命名空间" \
-  "[ \"\$(kubectl -n f-globex-shop-dev get app web -o jsonpath='{.status.phase}')\" = Running ] && [ \"\$(kubectl -n $NS get app web -o jsonpath='{.status.phase}')\" = Running ]"
+# 第一次运行成功后，内核把镜像固定到运行过的摘要（KN-18），会再滚动一次；滚动期间旧副本退出前
+# 状态是 Progressing（KN-22），所以等这次滚动完成再核对
+both_running="[ \"\$(kubectl -n f-globex-shop-dev get app web -o jsonpath='{.status.phase}')\" = Running ] && [ \"\$(kubectl -n $NS get app web -o jsonpath='{.status.phase}')\" = Running ]"
+for _ in $(seq 1 30); do eval "$both_running" && break; sleep 2; done
+check "globex 的 web 就绪，且与 acme 的 web 分处不同命名空间" "$both_running"
 
 step "5. 提交时拒绝错误描述"
 out=$($FH apply -f $EX/bad-field.yaml 2>&1); rc=$?; echo "$out" | sed 's/^/    /'
